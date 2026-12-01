@@ -1,0 +1,473 @@
+#!/usr/bin/env bash
+# =============================================================================
+# google-locate.sh  —  YouTube 地区归属检测：本地 DNS 通道 + 直连通道 双路对照
+#
+# 原理（主体摘自 xykt/IPQuality 的 MediaUnlockTest_YouTube_Premium）：
+#   1. 带伪装 cookie 请求 https://www.youtube.com/premium
+#   2. 从返回 HTML 里抓 "contentRegion":"XX"  —— Google 边缘节点判定的地区
+#   3. grep 关键字判断可用性：ad-free / not available in your country / google.cn
+#   4. dig/nslookup 看域名是否被解析到私网地址 + 随机子域看是否通配符应答
+#
+# 双通道（默认同时跑，结果并列输出）：
+#   通道 A「本地解析」：系统 DNS 请求 —— DNS 解锁生效时走中继，地区=解锁商出口国
+#   通道 B「直连」    ：DoH 取 Google 官方解析后直连 —— 地区=本机真实归属
+#
+# 依赖：curl 或 wget 任一（自动选择，优先 curl）；解析用 dig/nslookup/getent 任一。
+#       wget 模式下通道 B 需要可写 /etc/hosts（即 root）才能固定解析结果。
+#
+# 用法：
+#   ./google-locate.sh             # 默认 IPv4，两路都测
+#   ./google-locate.sh -N          # 只测通道 A（省一次请求）
+#   ./google-locate.sh -D https://dns.google/resolve    # 指定 DoH 服务器
+#   ./google-locate.sh -6          # 走 IPv6（不做通道 B）
+#   ./google-locate.sh -x http://127.0.0.1:8080         # 走 HTTP 代理（不做通道 B）
+#   ./google-locate.sh -j          # 输出 JSON
+#   ./google-locate.sh -r          # 保留原始 HTML 到 ./yt-premium.{local,direct}.html
+#   ./google-locate.sh -q          # 一行结论
+#   ./google-locate.sh -i page.html  # 离线分析已保存的 HTML（加 -a 才跑通道 B）
+# =============================================================================
+
+set -uo pipefail
+
+IP_VER=4
+PROXY=""
+JSON=0
+RAW=0
+QUIET=0
+TIMEOUT=15
+IN_HTML=""
+MODE_DIRECT="always"     # always / never
+EXPLICIT_A=0
+DOH_URL=""
+HOSTS_FILE="${HOSTS_FILE:-/etc/hosts}"
+
+while getopts ":46x:i:D:jaNrhq" opt; do
+  case "$opt" in
+    4) IP_VER=4 ;;
+    6) IP_VER=6 ;;
+    x) PROXY="$OPTARG" ;;
+    i) IN_HTML="$OPTARG" ;;
+    D) DOH_URL="$OPTARG" ;;
+    j) JSON=1 ;;
+    a) MODE_DIRECT="always"; EXPLICIT_A=1 ;;
+    N) MODE_DIRECT="never" ;;
+    r) RAW=1 ;;
+    q) QUIET=1 ;;
+    h) sed -n '2,27p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    *) echo "未知参数，-h 查看用法" >&2; exit 2 ;;
+  esac
+done
+
+# ---------- 颜色（非 tty 时自动关闭） ----------
+if [ -t 1 ] && [ "$JSON" -eq 0 ]; then
+  C_R=$'\033[31m'; C_G=$'\033[32m'; C_Y=$'\033[33m'
+  C_B=$'\033[1m';  C_N=$'\033[0m'
+else
+  C_R=""; C_G=""; C_Y=""; C_B=""; C_N=""
+fi
+
+# ---------- 传输层探测：curl 优先，退回 wget ----------
+HAVE_CURL=0; HAVE_WGET=0; WGET_BUSYBOX=0
+command -v curl >/dev/null 2>&1 && HAVE_CURL=1
+if command -v wget >/dev/null 2>&1; then
+  HAVE_WGET=1
+  # GNU wget 的 --help 首行含 "GNU Wget"；busybox wget 没有 --version，只吐 usage
+  wget --help 2>&1 | grep -qi 'gnu wget' || WGET_BUSYBOX=1
+fi
+if [ "$HAVE_CURL" -eq 0 ] && [ "$HAVE_WGET" -eq 0 ]; then
+  echo "错误：需要 curl 或 wget 之一（apt install curl / apk add curl）" >&2
+  exit 3
+fi
+if [ "$HAVE_CURL" -eq 1 ]; then TRANSPORT="curl"; else TRANSPORT="wget"; fi
+# 调试/测试用：强制走 wget 分支（YT_FORCE_WGET=1），便于在没有 curl 的环境外验证逻辑
+[ "${YT_FORCE_WGET:-0}" = "1" ] && HAVE_CURL=0 && TRANSPORT="wget"
+if [ -n "$PROXY" ]; then
+  export http_proxy="$PROXY" https_proxy="$PROXY"
+  # wget 不支持 socks，只有 curl 支持
+  case "$PROXY" in
+    socks*) [ "$HAVE_CURL" -eq 0 ] && { echo "错误：wget 不支持 socks 代理，请安装 curl" >&2; exit 3; } ;;
+  esac
+fi
+
+UA="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+# CONSENT 必带：欧盟出口不带它会返回 cookie 墙页，拿不到正文
+# 其余 cookie 只为稳定会话；地区判定只认边缘节点按 IP 写入的 contentRegion，与 PREF 的 tz 无关
+COOKIE="YSC=BiCUU3-5Gdk; CONSENT=YES+cb.20220301-11-p0.en+FX+700; GPS=1; VISITOR_INFO1_LIVE=4VwPMkB7W5A; PREF=tz=Asia.Shanghai; _gcl_au=1.1.1809531354.1646633279"
+YT_URL="https://www.youtube.com/premium"
+
+TMPDIR_D="${TMPDIR:-/tmp}"
+HTML1="$(mktemp "$TMPDIR_D/yt-unlock.XXXXXX.1.html")"
+HTML2="$(mktemp "$TMPDIR_D/yt-unlock.XXXXXX.2.html")"
+HOSTS_BAK=""
+HOSTS_ADDED=0
+
+hosts_override_off() {
+  if [ "$HOSTS_ADDED" -eq 1 ] && [ -n "$HOSTS_BAK" ] && [ -r "$HOSTS_BAK" ]; then
+    cat "$HOSTS_BAK" > "$HOSTS_FILE" 2>/dev/null
+  fi
+  HOSTS_ADDED=0
+}
+cleanup() {
+  hosts_override_off
+  rm -f "$HTML1" "$HTML2" ${HOSTS_BAK:+"$HOSTS_BAK"}
+}
+trap cleanup EXIT INT TERM
+
+CURL_OPTS=(-sSL --max-time "$TIMEOUT" "-$IP_VER")
+[ -n "$PROXY" ] && CURL_OPTS+=(--proxy "$PROXY")
+
+# ---------- 传输抽象 ----------
+LAST_RC=0
+LAST_CODE=0
+MIN_SIZE=1000            # 响应太短视为失败（离线分析模式置 0）
+
+fetch_html() {           # fetch_html <输出文件> [curl 专用额外参数...]
+  local out="$1"; shift
+  LAST_CODE=0
+  if [ "$HAVE_CURL" -eq 1 ]; then
+    LAST_CODE=$(curl "${CURL_OPTS[@]}" "$@" -o "$out" -w '%{http_code}' \
+      -A "$UA" -H "Accept-Language: en" -b "$COOKIE" "$YT_URL" 2>/dev/null)
+    LAST_RC=$?
+    return
+  fi
+  # ---- wget 分支（GNU / busybox 参数集不同） ----
+  local w=( -O "$out" -T "$TIMEOUT" -U "$UA"
+            --header="Accept-Language: en" --header="Cookie: $COOKIE" )
+  [ "$WGET_BUSYBOX" -eq 0 ] && w+=( "-$IP_VER" )
+  [ -n "$PROXY" ] && [ "$WGET_BUSYBOX" -eq 1 ] && w+=( -Y on )
+  if [ "$WGET_BUSYBOX" -eq 1 ]; then
+    wget -q "${w[@]}" "$YT_URL" 2>/dev/null
+    LAST_RC=$?
+  else
+    local err
+    err=$(wget --no-verbose -S "${w[@]}" "$YT_URL" 2>&1)
+    LAST_RC=$?
+    LAST_CODE=$(printf '%s\n' "$err" | grep -o 'HTTP/[0-9.]* [0-9]\{3\}' | tail -1 | awk '{print $2}')
+    [ -z "$LAST_CODE" ] && LAST_CODE=0
+  fi
+}
+
+http_get() {             # http_get <url> ["Header: value"...] → 正文
+  local url="$1"; shift
+  local h=() x
+  if [ "$HAVE_CURL" -eq 1 ]; then
+    for x in "$@"; do h+=( -H "$x" ); done
+    curl -s --max-time 8 "${h[@]}" "$url" 2>/dev/null
+  else
+    for x in "$@"; do h+=( --header="$x" ); done
+    wget -q -T 8 -O - "${h[@]}" "$url" 2>/dev/null
+  fi
+}
+
+# ---------- 通用判定 ----------
+classify_html() {        # classify_html <html文件>
+  local f="$1" size
+  size=$(wc -c < "$f" 2>/dev/null | tr -d ' '); size=${size:-0}
+  ST=""; ST_LABEL=""; REGION=""
+
+  if [ "$LAST_RC" -ne 0 ] || [ "$size" -lt "$MIN_SIZE" ]; then
+    ST="FAILED"; ST_LABEL="连接失败"; return
+  fi
+  if grep -q 'www\.google\.cn' "$f"; then
+    ST="CN";     ST_LABEL="被重定向至 google.cn"
+  elif grep -q 'not available in your country' "$f"; then
+    ST="NOPREM"; ST_LABEL="该地区不提供 Premium"
+  elif grep -q 'ad-free' "$f"; then
+    ST="OK";     ST_LABEL="解锁"
+  else
+    ST="FAILED"; ST_LABEL="页面特征未识别（YouTube 可能改了文案）"
+  fi
+
+  # 地区：contentRegion 为主，GL / countryCode 兜底（取最后一次出现，与上游 xykt/IPQuality 保持一致）
+  REGION=$(grep -o '"contentRegion":"[^"]*"' "$f" | tail -1 | sed 's/.*:"//; s/"$//')
+  [ -z "$REGION" ] && REGION=$(grep -o '"GL":"[A-Z]\{2\}"' "$f" | tail -1 | sed 's/.*:"//; s/"$//')
+  [ -z "$REGION" ] && REGION=$(grep -o '"countryCode":"[A-Z]\{2\}"' "$f" | tail -1 | sed 's/.*:"//; s/"$//')
+}
+
+# ---------- 通道 A：本地解析 ----------
+if [ -n "$IN_HTML" ]; then
+  if [ ! -r "$IN_HTML" ]; then echo "读不到文件: $IN_HTML" >&2; exit 2; fi
+  cp "$IN_HTML" "$HTML1" 2>/dev/null || exit 2
+  LAST_RC=0; LAST_CODE=200; MIN_SIZE=0
+else
+  fetch_html "$HTML1"
+fi
+classify_html "$HTML1"
+A_ST="$ST"; A_LABEL="$ST_LABEL"; A_REGION="$REGION"
+HTTP_CODE=$LAST_CODE
+HTML_SIZE=$(wc -c < "$HTML1" 2>/dev/null | tr -d ' '); HTML_SIZE=${HTML_SIZE:-0}
+
+if [ "$RAW" -eq 1 ]; then
+  cp "$HTML1" ./yt-premium.local.html 2>/dev/null && echo "通道 A HTML: ./yt-premium.local.html" >&2
+fi
+
+# ---------- 判定本地解析是否被改写 ----------
+is_private_v4() {
+  case "$1" in
+    10.*|127.*|0.*|192.168.*|169.254.*) return 0 ;;
+    172.1[6-9].*|172.2[0-9].*|172.3[01].*) return 0 ;;
+    100.6[4-9].*|100.[7-9][0-9].*|100.1[01][0-9].*|100.12[0-7].*) return 0 ;;
+    198.1[89].*) return 0 ;;   # RFC2544 benchmark 段，clash fake-ip / DNS 解锁常用
+    *) return 1 ;;
+  esac
+}
+
+is_private_v6() {
+  case "${1,,}" in
+    ::1|fe80:*|fc*|fd*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+# 统一解析：优先 dig，其次 nslookup，最后 getent（glibc 自带，最通用）
+resolve_host() {
+  local host="$1" out=""
+  if command -v dig >/dev/null 2>&1; then
+    out=$(dig +short "-$IP_VER" "$host" "$([ "$IP_VER" -eq 6 ] && echo AAAA || echo A)" 2>/dev/null | grep -E '^[0-9a-fA-F:.]+$' | head -1)
+  fi
+  if [ -z "$out" ] && command -v nslookup >/dev/null 2>&1; then
+    out=$(nslookup "-type=$([ "$IP_VER" -eq 6 ] && echo AAAA || echo A)" "$host" 2>/dev/null \
+          | awk '/^Address: /{print $2}' | grep -E '^[0-9a-fA-F:.]+$' | head -1)
+  fi
+  if [ -z "$out" ] && command -v getent >/dev/null 2>&1; then
+    out=$(getent ahosts "$host" 2>/dev/null | awk '{print $1}' | grep -E '^[0-9a-fA-F:.]+$' \
+          | { if [ "$IP_VER" -eq 6 ]; then grep ':' ; else grep -v ':' ; fi; } | head -1)
+  fi
+  printf '%s' "$out"
+}
+
+LOCAL_DNS_IP=$(resolve_host www.youtube.com)
+DNS_VERDICT=""; DNS_DETAIL=""
+
+if [ -z "$LOCAL_DNS_IP" ]; then
+  DNS_VERDICT="UNKNOWN"; DNS_DETAIL="DNS 解析失败"
+elif [ "$IP_VER" -eq 6 ]; then
+  if is_private_v6 "$LOCAL_DNS_IP"; then
+    DNS_VERDICT="VIADNS"; DNS_DETAIL="解析到内网 IPv6 $LOCAL_DNS_IP"
+  else
+    DNS_VERDICT="NATIVE"; DNS_DETAIL="公网 IP $LOCAL_DNS_IP"
+  fi
+else
+  if is_private_v4 "$LOCAL_DNS_IP"; then
+    DNS_VERDICT="VIADNS"; DNS_DETAIL="解析到非公网 IP $LOCAL_DNS_IP（DNS 解锁 / fake-ip）"
+  else
+    DNS_VERDICT="NATIVE"; DNS_DETAIL="公网 IP $LOCAL_DNS_IP"
+  fi
+fi
+
+# 通配符 DNS 探测：不存在的随机子域居然能解析 → DNS 在应答一切
+WILD_IP=$(resolve_host "test$RANDOM$RANDOM.www.youtube.com")
+if [ -n "$WILD_IP" ]; then
+  DNS_VERDICT="VIADNS"; DNS_DETAIL="$DNS_DETAIL；通配符 DNS 应答 $WILD_IP"
+fi
+
+# ---------- 通道 B：DoH 直连 ----------
+B_ST=""; B_LABEL=""; B_REGION=""; B_NOTE=""; EGRESS_IP=""; EGRESS_LOC=""
+DOH_USED=""; REAL_IP=""; DOH_SET=""; DNS_REWRITTEN=0; DIRECT_RUN=0
+
+doh_answers() {          # doh_answers <host> <A|AAAA> → 每行一个 IP
+  local host="$1" typ="$2" ep out ips
+  for ep in ${DOH_URL:+"$DOH_URL"} "https://1.1.1.1/dns-query" "https://dns.google/resolve"; do
+    out=$(http_get "${ep}?name=${host}&type=${typ}" "accept: application/dns-json")
+    [ -z "$out" ] && continue
+    ips=$(printf '%s' "$out" | grep -o '"data": *"[0-9a-fA-F.:]*"' \
+          | sed 's/.*"\([0-9a-fA-F.:]*\)"$/\1/')
+    if [ -n "$ips" ]; then printf '%s\n' "$ips"; return 0; fi
+  done
+  return 1
+}
+
+hosts_override_on() {    # hosts_override_on <ip> —— 临时把域名钉到指定 IP
+  local ip="$1"
+  [ -w "$HOSTS_FILE" ] || return 1
+  HOSTS_BAK=$(mktemp "$TMPDIR_D/yt-hosts.XXXXXX") || return 1
+  cp "$HOSTS_FILE" "$HOSTS_BAK" 2>/dev/null || return 1
+  printf '\n# google-locate.sh temporary\n%s www.youtube.com\n' "$ip" >> "$HOSTS_FILE" 2>/dev/null || return 1
+  HOSTS_ADDED=1
+  return 0
+}
+
+if [ -n "$PROXY" ]; then
+  B_NOTE="已指定代理，无法绕过代理自身解析，跳过通道 B"
+elif [ "$IP_VER" -eq 6 ]; then
+  B_NOTE="IPv6 模式下不做通道 B（DoH 走 v4 更可靠）"
+elif [ "$MODE_DIRECT" = "never" ]; then
+  B_NOTE="已用 -N 关闭通道 B"
+elif [ -n "$IN_HTML" ] && [ "$EXPLICIT_A" -eq 0 ]; then
+  B_NOTE="离线分析模式，跳过通道 B（加 -a 可强制）"
+else
+  DIRECT_RUN=1
+  # B0. 取 Google 官方解析集，用于判断本地解析是否被改写
+  DOH_SET=$(doh_answers www.youtube.com "$([ "$IP_VER" -eq 6 ] && echo AAAA || echo A)")
+  REAL_IP=$(printf '%s' "$DOH_SET" | head -1)
+  if [ -n "$LOCAL_DNS_IP" ] && [ -n "$DOH_SET" ]; then
+    printf '%s\n' "$DOH_SET" | grep -qxF "$LOCAL_DNS_IP" || DNS_REWRITTEN=1
+  fi
+
+  if [ "$HAVE_CURL" -eq 1 ]; then
+    # B1. curl 自带 DoH：整条重定向链都走 DoH
+    DOH_TRY="${DOH_URL:-https://1.1.1.1/dns-query}"
+    fetch_html "$HTML2" --doh-url "$DOH_TRY"
+    if [ "$LAST_RC" -ne 0 ] && [ -z "$DOH_URL" ]; then
+      DOH_TRY="https://dns.google/resolve"
+      fetch_html "$HTML2" --doh-url "$DOH_TRY"
+    fi
+    if [ "$LAST_RC" -eq 0 ]; then
+      DOH_USED="$DOH_TRY"
+    elif [ -n "$REAL_IP" ]; then
+      # B2. 退回手工 DoH 解析 + --resolve 固定解析
+      DOH_USED="manual-doh → $REAL_IP"
+      fetch_html "$HTML2" --resolve "www.youtube.com:443:${REAL_IP}"
+    fi
+  else
+    # B1'. wget 没有 --resolve / --doh-url，只能临时改 hosts 固定解析
+    if [ -n "$REAL_IP" ] && hosts_override_on "$REAL_IP"; then
+      DOH_USED="wget + $HOSTS_FILE 临时覆盖 → $REAL_IP"
+      fetch_html "$HTML2"
+      hosts_override_off
+    elif [ -z "$REAL_IP" ]; then
+      B_NOTE="DoH 解析失败，无法直连"
+    else
+      B_NOTE="$HOSTS_FILE 不可写（需 root），wget 无法固定解析结果；装 curl 可启用通道 B"
+    fi
+  fi
+
+  if [ -n "$DOH_USED" ]; then
+    classify_html "$HTML2"
+    B_ST="$ST"; B_LABEL="$ST_LABEL"; B_REGION="$REGION"
+    [ "$RAW" -eq 1 ] && cp "$HTML2" ./yt-premium.direct.html 2>/dev/null \
+      && echo "通道 B HTML: ./yt-premium.direct.html" >&2
+
+    # B3. Cloudflare 视角的真实出口（纯 IP 访问，不需要 DNS）
+    TRACE=$(http_get "https://1.1.1.1/cdn-cgi/trace")
+    EGRESS_IP=$(printf '%s' "$TRACE" | sed -n 's/^ip=//p' | head -1)
+    EGRESS_LOC=$(printf '%s' "$TRACE" | sed -n 's/^loc=//p' | head -1)
+
+    # B4. 本地解析不在官方解析集且两路地区不同 → 确认是 DNS 改写
+    if [ "$DNS_REWRITTEN" -eq 1 ] && [ "$DNS_VERDICT" = "NATIVE" ] \
+       && [ -n "$B_REGION" ] && [ -n "$A_REGION" ] && [ "$A_REGION" != "$B_REGION" ]; then
+      DNS_VERDICT="VIADNS"
+      DNS_DETAIL="$DNS_DETAIL；本地解析 $LOCAL_DNS_IP 不在 Google 官方解析集内"
+    fi
+  fi
+fi
+
+# ---------- 结论 ----------
+VERDICT=""
+if [ -n "$B_ST" ]; then
+  if [ "$B_ST" = "FAILED" ]; then
+    VERDICT="直连不通 —— 本机只能靠本地解析（DNS 解锁）访问 YouTube"
+  elif [ "$B_ST" = "CN" ]; then
+    VERDICT="直连被识别为中国大陆 —— 本地解析掩盖了真实归属"
+  elif [ "$A_ST" = "OK" ] && [ -n "$A_REGION" ] && [ -n "$B_REGION" ] && [ "$A_REGION" != "$B_REGION" ]; then
+    VERDICT="本机真实地区 ${B_REGION}；本地解析（DNS 解锁）把 YouTube 出口伪装成 ${A_REGION}"
+  elif [ -n "$A_REGION" ] && [ "$A_REGION" = "$B_REGION" ]; then
+    if [ "$DNS_VERDICT" = "VIADNS" ]; then
+      VERDICT="本地解析已被改写（fake-ip / 通配符），但两路出口地区都是 ${B_REGION}"
+    else
+      VERDICT="两路地区一致（${B_REGION}）—— 本地解析未改写出口归属"
+    fi
+  else
+    VERDICT="直连 ${B_LABEL}${B_REGION:+ ${B_REGION}}；本地 ${A_LABEL}${A_REGION:+ ${A_REGION}}"
+  fi
+  if [ -n "$EGRESS_LOC" ] && [ -n "$B_REGION" ] && [ "$EGRESS_LOC" != "$B_REGION" ]; then
+    VERDICT="$VERDICT（注：Cloudflare 看到出口在 ${EGRESS_LOC}，Google 判定为 ${B_REGION}）"
+  fi
+fi
+
+# ---------- 输出 ----------
+if [ "$JSON" -eq 1 ]; then
+  esc() { printf '%s' "${1//\"/\\\"}"; }
+  cat <<EOF
+{
+  "transport": "$(esc "$TRANSPORT")",
+  "local": {
+    "status": "$(esc "$A_ST")",
+    "status_label": "$(esc "$A_LABEL")",
+    "region": "$(esc "$A_REGION")",
+    "resolved_ip": "$(esc "$LOCAL_DNS_IP")",
+    "unlock_type": "$(esc "$DNS_VERDICT")",
+    "dns_detail": "$(esc "$DNS_DETAIL")",
+    "dns_rewritten": $([ "$DNS_REWRITTEN" -eq 1 ] && echo true || echo false),
+    "http_code": ${HTTP_CODE:-0},
+    "html_size": $HTML_SIZE
+  },
+  "direct": {
+    "ran": $([ -n "$B_ST" ] && echo true || echo false),
+    "status": "$(esc "$B_ST")",
+    "status_label": "$(esc "$B_LABEL")",
+    "region": "$(esc "$B_REGION")",
+    "doh": "$(esc "$DOH_USED")",
+    "egress_ip": "$(esc "$EGRESS_IP")",
+    "egress_loc": "$(esc "$EGRESS_LOC")",
+    "note": "$(esc "$B_NOTE")"
+  },
+  "ip_version": $IP_VER,
+  "proxy": "$(esc "$PROXY")",
+  "verdict": "$(esc "$VERDICT")"
+}
+EOF
+  exit 0
+fi
+
+if [ "$QUIET" -eq 1 ]; then
+  if [ -n "$B_ST" ]; then
+    printf 'local:%s %s %s | direct:%s %s\n' \
+      "$A_LABEL" "${A_REGION:-??}" "$DNS_VERDICT" "$B_LABEL" "${B_REGION:-??}"
+  else
+    printf 'local:%s %s %s\n' "$A_LABEL" "${A_REGION:-??}" "$DNS_VERDICT"
+  fi
+  exit 0
+fi
+
+color_status() {
+  case "$1" in
+    OK)        printf '%s%s%s' "$C_G" "$2" "$C_N" ;;
+    NOPREM)    printf '%s%s%s' "$C_Y" "$2" "$C_N" ;;
+    CN|FAILED) printf '%s%s%s' "$C_R" "$2" "$C_N" ;;
+    *)         printf '%s' "$2" ;;
+  esac
+}
+
+echo
+echo "${C_B}YouTube 解锁检测${C_N}  (IPv$IP_VER · 传输 $TRANSPORT${PROXY:+, 代理 $PROXY})"
+echo "════════════════════════════════════════════"
+echo "${C_B} 通道 A｜本地解析${C_N}  ${C_Y}(系统 DNS；DNS 解锁生效时走中继)${C_N}"
+case "$DNS_VERDICT" in
+  VIADNS) type_disp="${C_Y}${DNS_VERDICT}${C_N}" ;;
+  NATIVE) type_disp="${C_G}${DNS_VERDICT}${C_N}" ;;
+  *)      type_disp="${C_Y}${DNS_VERDICT}(无法判定)${C_N}" ;;
+esac
+printf '  解析    : %s   %s\n' "${LOCAL_DNS_IP:-无}" "$DNS_DETAIL"
+printf '  状态    : %s\n' "$(color_status "$A_ST" "$A_LABEL")"
+printf '  地区    : %s\n' "${A_REGION:-${C_Y}未取到${C_N}}"
+printf '  类型    : %s\n' "$type_disp"
+
+if [ -n "$B_ST" ]; then
+  SET_N=$(printf '%s\n' "$DOH_SET" | grep -c . )
+  echo "────────────────────────────────────────────"
+  echo "${C_B} 通道 B｜直连${C_N}  ${C_Y}(DoH 取 Google 官方解析，绕过本地 DNS)${C_N}"
+  printf '  解析    : %s%s\n' "${REAL_IP:-无}" "${REAL_IP:+   (官方解析集 ${SET_N} 条)}"
+  printf '  状态    : %s\n' "$(color_status "$B_ST" "$B_LABEL")"
+  printf '  地区    : %s\n' "${B_REGION:-${C_Y}未取到${C_N}}"
+  [ -n "$EGRESS_IP" ] && printf '  出口    : %s%s%s (%s)\n' "$C_B" "$EGRESS_IP" "$C_N" "${EGRESS_LOC:-?}"
+  [ -n "$DOH_USED" ]  && printf '  DoH     : %s\n' "$DOH_USED"
+  [ -n "$B_NOTE" ]    && printf '  备注    : %s\n' "$B_NOTE"
+elif [ -n "$B_NOTE" ]; then
+  echo "────────────────────────────────────────────"
+  echo "  ${C_Y}通道 B 未执行${C_N}: $B_NOTE"
+fi
+
+echo "════════════════════════════════════════════"
+if [ -n "$B_ST" ]; then
+  printf '  对照    : 本地 %s %s   ｜   直连 %s %s\n' \
+    "$A_LABEL" "${A_REGION:-??}" "$B_LABEL" "${B_REGION:-??}"
+fi
+[ -n "$VERDICT" ] && printf '%s 结论%s    : %s\n' "$C_B" "$C_N" "$VERDICT"
+if [ "$DNS_VERDICT" = "VIADNS" ]; then
+  echo "  ${C_Y}注意${C_N}: 通道 A 的地区是解锁服务商的中继出口，不等于本机真实归属"
+fi
+if [ "$A_ST" = "FAILED" ]; then
+  echo "  ${C_Y}提示${C_N}: 加 -r 保存 HTML 排查；GFW 环境下请用 -x 走代理"
+fi
+echo

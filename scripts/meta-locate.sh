@@ -1,0 +1,452 @@
+#!/usr/bin/env bash
+# =============================================================================
+# meta-locate.sh  —  检测 Meta 侧的地区归属（Instagram 主信号 + 双通道对照）
+#
+# 信号来源（实测出来的，不是猜的）：
+#   Instagram 网页是 Meta 的 Polaris/Polymer SSR 框架渲染的，首屏 JSON 里带一个
+#   PolarisSiteData 组件，字段就是边缘节点按客户端 IP 判定出的国家：
+#
+#     ["PolarisSiteData",[],{"country_code":"SG","device_id":"...",...},7365]
+#
+#   Facebook 用的是同一套框架，但该字段恒为 null；Threads / WhatsApp 干脆
+#   没有这个字段。所以本脚本只请求 Instagram，不做 FB/Threads 探测。
+#
+# 双通道（同 google-locate.sh 的思路）：
+#   通道 A「本地解析」：系统 DNS 请求 —— DNS 解锁生效时走中继，地区=解锁商出口国
+#   通道 B「直连」    ：DoH 取真实 IP 后直连 —— 地区=本机真实归属
+#
+# 依赖：curl 或 wget 任一（自动选择）；解析用 dig/nslookup/getent 任一。
+#       wget 模式下通道 B 需可写 /etc/hosts（即 root）。
+#
+# 用法：
+#   ./meta-locate.sh               # 默认 IPv4，两路都测
+#   ./meta-locate.sh -N            # 只测通道 A
+#   ./meta-locate.sh -D https://dns.google/resolve   # 指定 DoH
+#   ./meta-locate.sh -6            # IPv6（不做通道 B）
+#   ./meta-locate.sh -x http://127.0.0.1:8080        # 走 HTTP 代理
+#   ./meta-locate.sh -j            # JSON
+#   ./meta-locate.sh -q            # 一行结论
+#   ./meta-locate.sh -r            # 保留 HTML 到 ./meta-instagram.{local,direct}.html
+#   ./meta-locate.sh -i page.html  # 离线分析已保存的 Instagram 首页
+# =============================================================================
+
+set -uo pipefail
+
+IP_VER=4
+PROXY=""
+JSON=0
+RAW=0
+QUIET=0
+TIMEOUT=20
+IN_HTML=""
+MODE_DIRECT="always"
+EXPLICIT_A=0
+DOH_URL=""
+HOSTS_FILE="${HOSTS_FILE:-/etc/hosts}"
+
+IG_URL="https://www.instagram.com/"
+
+while getopts ":46x:i:D:jaNrhq" opt; do
+  case "$opt" in
+    4) IP_VER=4 ;;
+    6) IP_VER=6 ;;
+    x) PROXY="$OPTARG" ;;
+    i) IN_HTML="$OPTARG" ;;
+    D) DOH_URL="$OPTARG" ;;
+    j) JSON=1 ;;
+    a) MODE_DIRECT="always"; EXPLICIT_A=1 ;;
+    N) MODE_DIRECT="never" ;;
+    r) RAW=1 ;;
+    q) QUIET=1 ;;
+    h) sed -n '2,30p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    *) echo "未知参数，-h 查看用法" >&2; exit 2 ;;
+  esac
+done
+
+if [ -t 1 ] && [ "$JSON" -eq 0 ]; then
+  C_R=$'\033[31m'; C_G=$'\033[32m'; C_Y=$'\033[33m'
+  C_B=$'\033[1m';  C_N=$'\033[0m'
+else
+  C_R=""; C_G=""; C_Y=""; C_B=""; C_N=""
+fi
+
+# ---------- 传输层 ----------
+HAVE_CURL=0; HAVE_WGET=0; WGET_BUSYBOX=0
+command -v curl >/dev/null 2>&1 && HAVE_CURL=1
+if command -v wget >/dev/null 2>&1; then
+  HAVE_WGET=1
+  wget --help 2>&1 | grep -qi 'gnu wget' || WGET_BUSYBOX=1
+fi
+if [ "$HAVE_CURL" -eq 0 ] && [ "$HAVE_WGET" -eq 0 ]; then
+  echo "错误：需要 curl 或 wget 之一（apt install curl / apk add curl）" >&2
+  exit 3
+fi
+if [ "$HAVE_CURL" -eq 1 ]; then TRANSPORT="curl"; else TRANSPORT="wget"; fi
+# 调试/测试用：强制走 wget 分支（变量名沿用 google-locate.sh 的 YT_FORCE_WGET）
+[ "${YT_FORCE_WGET:-0}" = "1" ] && HAVE_CURL=0 && TRANSPORT="wget"
+if [ -n "$PROXY" ]; then
+  export http_proxy="$PROXY" https_proxy="$PROXY"
+  case "$PROXY" in
+    socks*) [ "$HAVE_CURL" -eq 0 ] && { echo "错误：wget 不支持 socks 代理，请安装 curl" >&2; exit 3; } ;;
+  esac
+fi
+
+UA="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+# Instagram 对裸请求会返 400 或只给一段登录墙，下面是拿到 SSR 首屏所需的最小头集
+H_ACCEPT="text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8"
+H_LANG="en-US,en;q=0.9"
+
+TMPDIR_D="${TMPDIR:-/tmp}"
+HTML1="$(mktemp "$TMPDIR_D/meta-locate.XXXXXX.1.html")"
+HTML2="$(mktemp "$TMPDIR_D/meta-locate.XXXXXX.2.html")"
+HOSTS_BAK=""
+HOSTS_ADDED=0
+
+hosts_override_off() {
+  if [ "$HOSTS_ADDED" -eq 1 ] && [ -n "$HOSTS_BAK" ] && [ -r "$HOSTS_BAK" ]; then
+    cat "$HOSTS_BAK" > "$HOSTS_FILE" 2>/dev/null
+  fi
+  HOSTS_ADDED=0
+}
+cleanup() { hosts_override_off; rm -f "$HTML1" "$HTML2" ${HOSTS_BAK:+"$HOSTS_BAK"}; }
+trap cleanup EXIT INT TERM
+
+CURL_OPTS=(-sSL --max-time "$TIMEOUT" "-$IP_VER")
+[ -n "$PROXY" ] && CURL_OPTS+=(--proxy "$PROXY")
+
+LAST_RC=0
+LAST_CODE=0
+MIN_SIZE=2000
+
+fetch_html() {           # fetch_html <url> <输出文件> [curl 额外参数...]
+  local url="$1" out="$2"; shift 2
+  LAST_CODE=0
+  if [ "$HAVE_CURL" -eq 1 ]; then
+    LAST_CODE=$(curl "${CURL_OPTS[@]}" "$@" -o "$out" -w '%{http_code}' \
+      -A "$UA" -H "Accept: $H_ACCEPT" -H "Accept-Language: $H_LANG" \
+      -H 'sec-fetch-dest: document' -H 'sec-fetch-mode: navigate' \
+      -H 'sec-fetch-site: none' -H 'upgrade-insecure-requests: 1' "$url" 2>/dev/null)
+    LAST_RC=$?
+    return
+  fi
+  local w=( -O "$out" -T "$TIMEOUT" -U "$UA" --header="Accept: $H_ACCEPT"
+            --header="Accept-Language: $H_LANG" --header="sec-fetch-mode: navigate" )
+  [ "$WGET_BUSYBOX" -eq 0 ] && w+=( "-$IP_VER" )
+  [ -n "$PROXY" ] && [ "$WGET_BUSYBOX" -eq 1 ] && w+=( -Y on )
+  if [ "$WGET_BUSYBOX" -eq 1 ]; then
+    wget -q "${w[@]}" "$url" 2>/dev/null; LAST_RC=$?
+  else
+    local err
+    err=$(wget --no-verbose -S "${w[@]}" "$url" 2>&1); LAST_RC=$?
+    LAST_CODE=$(printf '%s\n' "$err" | grep -o 'HTTP/[0-9.]* [0-9]\{3\}' | tail -1 | awk '{print $2}')
+    [ -z "$LAST_CODE" ] && LAST_CODE=0
+  fi
+}
+
+http_get() {             # http_get <url> ["Header: value"...] → 正文
+  local url="$1"; shift
+  local h=() x
+  if [ "$HAVE_CURL" -eq 1 ]; then
+    for x in "$@"; do h+=( -H "$x" ); done
+    curl -s --max-time 10 "${h[@]}" "$url" 2>/dev/null
+  else
+    for x in "$@"; do h+=( --header="$x" ); done
+    wget -q -T 10 -O - "${h[@]}" "$url" 2>/dev/null
+  fi
+}
+
+# ---------- 从 Instagram 首页提取地区 ----------
+# 只认 SSR blob 里 PolarisSiteData 的 country_code，不接受任何别的猜测
+# country_code 为 null 时下面这条 grep 命中不了（要求恰好 2 个字母），结果自然是空
+ig_region() {            # ig_region <file> → 打印 XX / 空
+  local f="$1" v
+  v=$(grep -o '"country_code":"[A-Za-z]\{2\}"' "$f" | tail -1 | sed 's/.*:"//; s/"$//')
+  [ "$v" = "null" ] && v=""
+  printf '%s' "$v"
+}
+
+classify_ig() {          # classify_ig <file> → ST / ST_LABEL / REGION
+  local f="$1" size
+  size=$(wc -c < "$f" 2>/dev/null | tr -d ' '); size=${size:-0}
+  ST=""; ST_LABEL=""; REGION=""
+
+  if [ "$LAST_RC" -ne 0 ] || [ "$size" -lt "$MIN_SIZE" ]; then
+    ST="FAILED"; ST_LABEL="连接失败"; return
+  fi
+  case "$LAST_CODE" in
+    429) ST="RATELIMIT"; ST_LABEL="被限流 (429)" ;;
+    403) ST="BLOCKED";   ST_LABEL="被拒绝 (403)" ;;
+    200|0) : ;;
+    *)   [ "$LAST_CODE" -ge 400 ] 2>/dev/null && { ST="BLOCKED"; ST_LABEL="HTTP $LAST_CODE"; } ;;
+  esac
+  [ -n "$ST" ] && return
+
+  if ! grep -q 'PolarisSiteData' "$f"; then
+    ST="FAILED"; ST_LABEL="页面结构不识别（IG 可能改了渲染方式）"; return
+  fi
+  REGION=$(ig_region "$f")
+  if [ -n "$REGION" ]; then
+    ST="OK"; ST_LABEL="有地区信号"
+  else
+    ST="NOREGION"; ST_LABEL="页面正常但 country_code 为空"
+  fi
+}
+
+# ---------- 通道 A：本地解析 ----------
+if [ -n "$IN_HTML" ]; then
+  [ -r "$IN_HTML" ] || { echo "读不到文件: $IN_HTML" >&2; exit 2; }
+  cp "$IN_HTML" "$HTML1" 2>/dev/null || exit 2
+  LAST_RC=0; LAST_CODE=200; MIN_SIZE=0
+else
+  fetch_html "$IG_URL" "$HTML1"
+fi
+classify_ig "$HTML1"
+A_ST="$ST"; A_LABEL="$ST_LABEL"; A_REGION="$REGION"
+HTTP_CODE=$LAST_CODE
+HTML_SIZE=$(wc -c < "$HTML1" 2>/dev/null | tr -d ' '); HTML_SIZE=${HTML_SIZE:-0}
+[ "$RAW" -eq 1 ] && cp "$HTML1" ./meta-instagram.local.html 2>/dev/null
+
+# ---------- 本地解析是否被改写 ----------
+is_private_v4() {
+  case "$1" in
+    10.*|127.*|0.*|192.168.*|169.254.*) return 0 ;;
+    172.1[6-9].*|172.2[0-9].*|172.3[01].*) return 0 ;;
+    100.6[4-9].*|100.[7-9][0-9].*|100.1[01][0-9].*|100.12[0-7].*) return 0 ;;
+    198.1[89].*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+resolve_host() {
+  local host="$1" out=""
+  if command -v dig >/dev/null 2>&1; then
+    out=$(dig +short "-$IP_VER" "$host" "$([ "$IP_VER" -eq 6 ] && echo AAAA || echo A)" 2>/dev/null | grep -E '^[0-9a-fA-F:.]+$' | head -1)
+  fi
+  if [ -z "$out" ] && command -v nslookup >/dev/null 2>&1; then
+    out=$(nslookup "-type=$([ "$IP_VER" -eq 6 ] && echo AAAA || echo A)" "$host" 2>/dev/null \
+          | awk '/^Address: /{print $2}' | grep -E '^[0-9a-fA-F:.]+$' | head -1)
+  fi
+  if [ -z "$out" ] && command -v getent >/dev/null 2>&1; then
+    out=$(getent ahosts "$host" 2>/dev/null | awk '{print $1}' | grep -E '^[0-9a-fA-F:.]+$' \
+          | { if [ "$IP_VER" -eq 6 ]; then grep ':' ; else grep -v ':' ; fi; } | head -1)
+  fi
+  printf '%s' "$out"
+}
+
+LOCAL_DNS_IP=$(resolve_host www.instagram.com)
+DNS_VERDICT=""; DNS_DETAIL=""
+if [ -z "$LOCAL_DNS_IP" ]; then
+  DNS_VERDICT="UNKNOWN"; DNS_DETAIL="DNS 解析失败"
+elif [ "$IP_VER" -eq 4 ] && is_private_v4 "$LOCAL_DNS_IP"; then
+  DNS_VERDICT="VIADNS"; DNS_DETAIL="解析到非公网 IP $LOCAL_DNS_IP（DNS 解锁 / fake-ip）"
+else
+  DNS_VERDICT="NATIVE"; DNS_DETAIL="公网 IP $LOCAL_DNS_IP"
+fi
+WILD_IP=$(resolve_host "test$RANDOM$RANDOM.www.instagram.com")
+[ -n "$WILD_IP" ] && { DNS_VERDICT="VIADNS"; DNS_DETAIL="$DNS_DETAIL；通配符 DNS 应答 $WILD_IP"; }
+
+# ---------- 通道 B：DoH 直连 ----------
+B_ST=""; B_LABEL=""; B_REGION=""; B_NOTE=""; EGRESS_IP=""; EGRESS_LOC=""
+DOH_USED=""; REAL_IP=""; DOH_SET=""; DNS_REWRITTEN=0
+
+doh_answers() {          # doh_answers <host> <A|AAAA> → 每行一个 IP
+  local host="$1" typ="$2" ep out ips
+  for ep in ${DOH_URL:+"$DOH_URL"} "https://1.1.1.1/dns-query" "https://dns.google/resolve"; do
+    out=$(http_get "${ep}?name=${host}&type=${typ}" "accept: application/dns-json")
+    [ -z "$out" ] && continue
+    ips=$(printf '%s' "$out" | grep -o '"data": *"[0-9a-fA-F.:]*"' | sed 's/.*"\([0-9a-fA-F.:]*\)"$/\1/')
+    if [ -n "$ips" ]; then printf '%s\n' "$ips"; return 0; fi
+  done
+  return 1
+}
+
+hosts_override_on() {    # hosts_override_on <ip> —— 临时把域名钉到指定 IP
+  local ip="$1"
+  [ -w "$HOSTS_FILE" ] || return 1
+  HOSTS_BAK=$(mktemp "$TMPDIR_D/meta-hosts.XXXXXX") || return 1
+  cp "$HOSTS_FILE" "$HOSTS_BAK" 2>/dev/null || return 1
+  printf '\n# meta-locate.sh temporary\n%s www.instagram.com\n' "$ip" >> "$HOSTS_FILE" 2>/dev/null || return 1
+  HOSTS_ADDED=1
+  return 0
+}
+
+if [ -n "$PROXY" ]; then
+  B_NOTE="已指定代理，无法绕过代理自身解析，跳过通道 B"
+elif [ "$IP_VER" -eq 6 ]; then
+  B_NOTE="IPv6 模式下不做通道 B（DoH 走 v4 更可靠）"
+elif [ "$MODE_DIRECT" = "never" ]; then
+  B_NOTE="已用 -N 关闭通道 B"
+elif [ -n "$IN_HTML" ] && [ "$EXPLICIT_A" -eq 0 ]; then
+  B_NOTE="离线分析模式，跳过通道 B（加 -a 可强制）"
+else
+  # B0. 取官方解析集，用于判断本地解析是否被改写
+  DOH_SET=$(doh_answers www.instagram.com "$([ "$IP_VER" -eq 6 ] && echo AAAA || echo A)")
+  REAL_IP=$(printf '%s' "$DOH_SET" | head -1)
+  if [ -n "$LOCAL_DNS_IP" ] && [ -n "$DOH_SET" ]; then
+    printf '%s\n' "$DOH_SET" | grep -qxF "$LOCAL_DNS_IP" || DNS_REWRITTEN=1
+  fi
+
+  if [ "$HAVE_CURL" -eq 1 ]; then
+    # B1. curl 自带 DoH：整条重定向链都走 DoH
+    DOH_TRY="${DOH_URL:-https://1.1.1.1/dns-query}"
+    fetch_html "$IG_URL" "$HTML2" --doh-url "$DOH_TRY"
+    if [ "$LAST_RC" -ne 0 ] && [ -z "$DOH_URL" ]; then
+      DOH_TRY="https://dns.google/resolve"
+      fetch_html "$IG_URL" "$HTML2" --doh-url "$DOH_TRY"
+    fi
+    if [ "$LAST_RC" -eq 0 ]; then
+      DOH_USED="$DOH_TRY"
+    elif [ -n "$REAL_IP" ]; then
+      # B2. 退回手工 DoH 解析 + --resolve 固定解析
+      DOH_USED="manual-doh → $REAL_IP"
+      fetch_html "$IG_URL" "$HTML2" --resolve "www.instagram.com:443:${REAL_IP}"
+    fi
+  else
+    # B1'. wget 没有 --resolve / --doh-url，只能临时改 hosts 固定解析
+    if [ -n "$REAL_IP" ] && hosts_override_on "$REAL_IP"; then
+      DOH_USED="wget + $HOSTS_FILE 临时覆盖 → $REAL_IP"
+      fetch_html "$IG_URL" "$HTML2"
+      hosts_override_off
+    elif [ -z "$REAL_IP" ]; then
+      B_NOTE="DoH 解析失败，无法直连"
+    else
+      B_NOTE="$HOSTS_FILE 不可写（需 root），wget 无法固定解析结果；装 curl 可启用通道 B"
+    fi
+  fi
+
+  if [ -n "$DOH_USED" ]; then
+    classify_ig "$HTML2"
+    B_ST="$ST"; B_LABEL="$ST_LABEL"; B_REGION="$REGION"
+    [ "$RAW" -eq 1 ] && cp "$HTML2" ./meta-instagram.direct.html 2>/dev/null
+    # B3. Cloudflare 视角的真实出口（纯 IP 访问，不需要 DNS）
+    TRACE=$(http_get "https://1.1.1.1/cdn-cgi/trace")
+    EGRESS_IP=$(printf '%s' "$TRACE" | sed -n 's/^ip=//p' | head -1)
+    EGRESS_LOC=$(printf '%s' "$TRACE" | sed -n 's/^loc=//p' | head -1)
+    # B4. 本地解析不在官方解析集且两路地区不同 → 确认是 DNS 改写
+    if [ "$DNS_REWRITTEN" -eq 1 ] && [ "$DNS_VERDICT" = "NATIVE" ] \
+       && [ -n "$B_REGION" ] && [ -n "$A_REGION" ] && [ "$A_REGION" != "$B_REGION" ]; then
+      DNS_VERDICT="VIADNS"; DNS_DETAIL="$DNS_DETAIL；本地解析 $LOCAL_DNS_IP 不在官方解析集内"
+    fi
+  fi
+fi
+
+# ---------- 结论 ----------
+VERDICT=""
+if [ -n "$B_ST" ]; then
+  if [ -z "$B_REGION" ] && [ -z "$A_REGION" ]; then
+    VERDICT="两路都没拿到地区信号（通道 A ${A_LABEL} / 通道 B ${B_LABEL}）"
+  elif [ -z "$B_REGION" ]; then
+    VERDICT="本地解析给出 ${A_REGION}，但直连拿不到地区（通道 B ${B_LABEL}）——无法确认真实归属"
+  elif [ -z "$A_REGION" ]; then
+    VERDICT="直连地区 ${B_REGION}；本地解析无地区信号"
+  elif [ "$A_REGION" != "$B_REGION" ]; then
+    VERDICT="本机真实地区 ${B_REGION}；本地解析把 Instagram 出口伪装成 ${A_REGION}"
+  elif [ "$DNS_VERDICT" = "VIADNS" ]; then
+    VERDICT="本地解析已被改写（fake-ip / 通配符），但两路出口地区都是 ${B_REGION}"
+  else
+    VERDICT="两路地区一致（${B_REGION}）—— 本地解析未改写出口归属"
+  fi
+  if [ -n "$EGRESS_LOC" ] && [ -n "$B_REGION" ] && [ "$EGRESS_LOC" != "$B_REGION" ]; then
+    VERDICT="$VERDICT（注：Cloudflare 看到出口在 ${EGRESS_LOC}）"
+  fi
+fi
+
+# ---------- 输出 ----------
+if [ "$JSON" -eq 1 ]; then
+  esc() { printf '%s' "${1//\"/\\\"}"; }
+  cat <<EOF
+{
+  "transport": "$(esc "$TRANSPORT")",
+  "local": {
+    "status": "$(esc "$A_ST")",
+    "status_label": "$(esc "$A_LABEL")",
+    "region": "$(esc "$A_REGION")",
+    "resolved_ip": "$(esc "$LOCAL_DNS_IP")",
+    "unlock_type": "$(esc "$DNS_VERDICT")",
+    "dns_detail": "$(esc "$DNS_DETAIL")",
+    "dns_rewritten": $([ "$DNS_REWRITTEN" -eq 1 ] && echo true || echo false),
+    "http_code": ${HTTP_CODE:-0}
+  },
+  "direct": {
+    "ran": $([ -n "$B_ST" ] && echo true || echo false),
+    "status": "$(esc "$B_ST")",
+    "status_label": "$(esc "$B_LABEL")",
+    "region": "$(esc "$B_REGION")",
+    "doh": "$(esc "$DOH_USED")",
+    "egress_ip": "$(esc "$EGRESS_IP")",
+    "egress_loc": "$(esc "$EGRESS_LOC")",
+    "note": "$(esc "$B_NOTE")"
+  },
+  "ip_version": $IP_VER,
+  "proxy": "$(esc "$PROXY")",
+  "verdict": "$(esc "$VERDICT")"
+}
+EOF
+  exit 0
+fi
+
+if [ "$QUIET" -eq 1 ]; then
+  if [ -n "$B_ST" ]; then
+    printf 'local:%s %s %s | direct:%s %s\n' "$A_LABEL" "${A_REGION:-??}" "$DNS_VERDICT" "$B_LABEL" "${B_REGION:-??}"
+  else
+    printf 'local:%s %s %s\n' "$A_LABEL" "${A_REGION:-??}" "$DNS_VERDICT"
+  fi
+  exit 0
+fi
+
+color() {                # color <ok|mid|bad> <文本> → 带色的文本
+  case "$1" in
+    ok)  printf '%s%s%s' "$C_G" "$2" "$C_N" ;;
+    mid) printf '%s%s%s' "$C_Y" "$2" "$C_N" ;;
+    bad) printf '%s%s%s' "$C_R" "$2" "$C_N" ;;
+  esac
+}
+tone() {                 # tone <ST> → ok / mid / bad
+  case "$1" in
+    OK) echo ok ;;
+    NOREGION|RATELIMIT) echo mid ;;
+    *) echo bad ;;
+  esac
+}
+
+echo
+echo "${C_B}Meta 地区检测${C_N}  (IPv$IP_VER · 传输 $TRANSPORT${PROXY:+, 代理 $PROXY})"
+echo "════════════════════════════════════════════"
+echo "${C_B} 通道 A｜本地解析${C_N}  ${C_Y}(系统 DNS；DNS 解锁生效时走中继)${C_N}"
+case "$DNS_VERDICT" in
+  VIADNS) type_disp="${C_Y}${DNS_VERDICT}${C_N}" ;;
+  NATIVE) type_disp="${C_G}${DNS_VERDICT}${C_N}" ;;
+  *)      type_disp="${C_Y}${DNS_VERDICT}(无法判定)${C_N}" ;;
+esac
+printf '  解析    : %s   %s\n' "${LOCAL_DNS_IP:-无}" "$DNS_DETAIL"
+printf '  状态    : %s\n' "$(color "$(tone "$A_ST")" "$A_LABEL")"
+printf '  地区    : %s\n' "${A_REGION:-${C_Y}未取到${C_N}}"
+printf '  类型    : %s\n' "$type_disp"
+
+if [ -n "$B_ST" ]; then
+  SET_N=$(printf '%s\n' "$DOH_SET" | grep -c . )
+  echo "────────────────────────────────────────────"
+  echo "${C_B} 通道 B｜直连${C_N}  ${C_Y}(DoH 取真实解析，绕过本地 DNS)${C_N}"
+  printf '  解析    : %s%s\n' "${REAL_IP:-无}" "${REAL_IP:+   (解析集 ${SET_N} 条)}"
+  printf '  状态    : %s\n' "$(color "$(tone "$B_ST")" "$B_LABEL")"
+  printf '  地区    : %s\n' "${B_REGION:-${C_Y}未取到${C_N}}"
+  [ -n "$EGRESS_IP" ] && printf '  出口    : %s%s%s (%s)\n' "$C_B" "$EGRESS_IP" "$C_N" "${EGRESS_LOC:-?}"
+  [ -n "$DOH_USED" ]  && printf '  DoH     : %s\n' "$DOH_USED"
+  [ -n "$B_NOTE" ]    && printf '  备注    : %s\n' "$B_NOTE"
+elif [ -n "$B_NOTE" ]; then
+  echo "────────────────────────────────────────────"
+  echo "  ${C_Y}通道 B 未执行${C_N}: $B_NOTE"
+fi
+
+echo "════════════════════════════════════════════"
+if [ -n "$B_ST" ]; then
+  printf '  对照    : 本地 %s   ｜   直连 %s\n' "${A_REGION:-??}" "${B_REGION:-??}"
+fi
+[ -n "$VERDICT" ] && printf '%s 结论%s    : %s\n' "$C_B" "$C_N" "$VERDICT"
+if [ "$DNS_VERDICT" = "VIADNS" ]; then
+  echo "  ${C_Y}注意${C_N}: 通道 A 的地区是解锁服务商的中继出口，不等于本机真实归属"
+fi
+if [ "$A_ST" = "RATELIMIT" ]; then
+  echo "  ${C_Y}提示${C_N}: Instagram 对频繁请求会返 429，等几分钟再试，或加 -x 换出口"
+fi
+echo
