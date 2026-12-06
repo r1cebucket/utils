@@ -23,7 +23,6 @@
 #   ./google-locate.sh -x http://127.0.0.1:8080         # 走 HTTP 代理（不做通道 B）
 #   ./google-locate.sh -j          # 输出 JSON
 #   ./google-locate.sh -r          # 保留原始 HTML 到 ./yt-premium.{local,direct}.html
-#   ./google-locate.sh -q          # 一行结论
 #   ./google-locate.sh -i page.html  # 离线分析已保存的 HTML（加 -a 才跑通道 B）
 # =============================================================================
 
@@ -33,7 +32,6 @@ IP_VER=4
 PROXY=""
 JSON=0
 RAW=0
-QUIET=0
 TIMEOUT=15
 IN_HTML=""
 MODE_DIRECT="always"     # always / never
@@ -41,7 +39,7 @@ EXPLICIT_A=0
 DOH_URL=""
 HOSTS_FILE="${HOSTS_FILE:-/etc/hosts}"
 
-while getopts ":46x:i:D:jaNrhq" opt; do
+while getopts ":46x:i:D:jaNrh" opt; do
   case "$opt" in
     4) IP_VER=4 ;;
     6) IP_VER=6 ;;
@@ -52,7 +50,6 @@ while getopts ":46x:i:D:jaNrhq" opt; do
     a) MODE_DIRECT="always"; EXPLICIT_A=1 ;;
     N) MODE_DIRECT="never" ;;
     r) RAW=1 ;;
-    q) QUIET=1 ;;
     h) sed -n '2,27p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) echo "未知参数，-h 查看用法" >&2; exit 2 ;;
   esac
@@ -448,64 +445,23 @@ EOF
   exit 0
 fi
 
-if [ "$QUIET" -eq 1 ]; then
-  if [ -n "$B_ST" ]; then
-    printf 'local:%s %s %s | direct:%s %s\n' \
-      "$A_LABEL" "${A_REGION:-??}" "$DNS_VERDICT" "$B_LABEL" "${B_REGION:-??}"
-  else
-    printf 'local:%s %s %s\n' "$A_LABEL" "${A_REGION:-??}" "$DNS_VERDICT"
-  fi
-  exit 0
-fi
-
-color_status() {
-  case "$1" in
-    OK)        printf '%s%s%s' "$C_G" "$2" "$C_N" ;;
-    NOPREM)    printf '%s%s%s' "$C_Y" "$2" "$C_N" ;;
-    CN|FAILED) printf '%s%s%s' "$C_R" "$2" "$C_N" ;;
-    *)         printf '%s' "$2" ;;
-  esac
-}
-
 echo
-echo "${C_B}YouTube 解锁检测${C_N}  (IPv$IP_VER · 传输 $TRANSPORT${PROXY:+, 代理 $PROXY})"
-echo "════════════════════════════════════════════"
-echo "${C_B} 通道 A｜本地解析${C_N}  ${C_Y}(系统 DNS；DNS 解锁生效时走中继)${C_N}"
-case "$DNS_VERDICT" in
-  VIADNS) type_disp="${C_Y}${DNS_VERDICT}${C_N}" ;;
-  NATIVE) type_disp="${C_G}${DNS_VERDICT}${C_N}" ;;
-  *)      type_disp="${C_Y}${DNS_VERDICT}(无法判定)${C_N}" ;;
-esac
-printf '  解析    : %s   %s\n' "${LOCAL_DNS_IP:-无}" "$DNS_DETAIL"
-printf '  状态    : %s\n' "$(color_status "$A_ST" "$A_LABEL")"
-printf '  地区    : %s\n' "${A_REGION:-${C_Y}未取到${C_N}}"
-printf '  类型    : %s\n' "$type_disp"
-
-if [ -n "$B_ST" ]; then
-  SET_N=$(printf '%s\n' "$DOH_SET" | grep -c . )
-  echo "────────────────────────────────────────────"
-  echo "${C_B} 通道 B｜直连${C_N}  ${C_Y}(DoH 取 Google 官方解析，绕过本地 DNS)${C_N}"
-  printf '  解析    : %s%s\n' "${REAL_IP:-无}" "${REAL_IP:+   (官方解析集 ${SET_N} 条)}"
-  printf '  状态    : %s\n' "$(color_status "$B_ST" "$B_LABEL")"
-  printf '  地区    : %s\n' "${B_REGION:-${C_Y}未取到${C_N}}"
-  [ -n "$EGRESS_IP" ] && printf '  出口    : %s%s%s (%s)\n' "$C_B" "$EGRESS_IP" "$C_N" "${EGRESS_LOC:-?}"
-  [ -n "$DOH_USED" ]  && printf '  DoH     : %s\n' "$DOH_USED"
-  [ -n "$B_NOTE" ]    && printf '  备注    : %s\n' "$B_NOTE"
-elif [ -n "$B_NOTE" ]; then
-  echo "────────────────────────────────────────────"
-  echo "  ${C_Y}通道 B 未执行${C_N}: $B_NOTE"
-fi
-
-echo "════════════════════════════════════════════"
-if [ -n "$B_ST" ]; then
-  printf '  对照    : 本地 %s %s   ｜   直连 %s %s\n' \
-    "$A_LABEL" "${A_REGION:-??}" "$B_LABEL" "${B_REGION:-??}"
-fi
-[ -n "$VERDICT" ] && printf '%s 结论%s    : %s\n' "$C_B" "$C_N" "$VERDICT"
-if [ "$DNS_VERDICT" = "VIADNS" ]; then
-  echo "  ${C_Y}注意${C_N}: 通道 A 的地区是解锁服务商的中继出口，不等于本机真实归属"
-fi
-if [ "$A_ST" = "FAILED" ]; then
-  echo "  ${C_Y}提示${C_N}: 加 -r 保存 HTML 排查；GFW 环境下请用 -x 走代理"
-fi
+echo "${C_B}Google 地区定位${C_N}  (IPv$IP_VER)"
+loc_line() {             # loc_line <标签> <地区> <状态文案> <未执行原因>
+  local label="$1" region="$2" st_label="$3" note="$4" reason
+  if [ -n "$region" ]; then
+    printf '  %-9s : %s%s%s\n' "$label" "$C_G" "$region" "$C_N"
+  elif [ -n "$note" ]; then
+    printf '  %-9s : %s未执行%s（%s）\n' "$label" "$C_Y" "$C_N" "$note"
+  else
+    case "$st_label" in
+      解锁|有地区信号|"该地区不提供 Premium"|"被重定向至 google.cn") reason="页面未返回地区字段" ;;
+      "") reason="未知原因" ;;
+      *)   reason="$st_label" ;;
+    esac
+    printf '  %-9s : %s获取失败%s（%s）\n' "$label" "$C_R" "$C_N" "$reason"
+  fi
+}
+loc_line "Local DNS" "$A_REGION" "$A_LABEL" ""
+loc_line "DoH" "$B_REGION" "$B_LABEL" "$B_NOTE"
 echo
