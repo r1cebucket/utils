@@ -16,13 +16,13 @@
 #   通道 B「直连」    ：DoH 取真实 IP 后直连 —— 地区=本机真实归属
 #
 # 依赖：curl 或 wget 任一（自动选择）；解析用 dig/nslookup/getent 任一。
-#       wget 模式下通道 B 需可写 /etc/hosts（即 root）。
+#       wget 模式下通道 B 需可写 /etc/hosts（即 root）；-6 模式 DoH 直连 Cloudflare/Google 的 v6 端点。
 #
 # 用法：
 #   ./meta-locate.sh               # 默认 IPv4，两路都测
 #   ./meta-locate.sh -N            # 只测通道 A
 #   ./meta-locate.sh -D https://dns.google/resolve   # 指定 DoH
-#   ./meta-locate.sh -6            # IPv6（不做通道 B）
+#   ./meta-locate.sh -6            # IPv6 双通道（通道 B 走 v6 DoH 端点，末位 v4 端点兜底 NAT64）
 #   ./meta-locate.sh -x http://127.0.0.1:8080        # 走 HTTP 代理
 #   ./meta-locate.sh -j            # JSON
 #   ./meta-locate.sh -q            # 一行结论
@@ -217,10 +217,23 @@ is_private_v4() {
   esac
 }
 
+is_private_v6() {         # 与 google-locate.sh 一致；v6 十六进制大小写都可能，先转小写
+  case "${1,,}" in
+    ::1|fe80:*|fc*|fd*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
 resolve_host() {
-  local host="$1" out=""
+  local host="$1" out="" qtype
+  qtype="$([ "$IP_VER" -eq 6 ] && echo AAAA || echo A)"
   if command -v dig >/dev/null 2>&1; then
-    out=$(dig +short "-$IP_VER" "$host" "$([ "$IP_VER" -eq 6 ] && echo AAAA || echo A)" 2>/dev/null | grep -E '^[0-9a-fA-F:.]+$' | head -1)
+    # dig 的 -4/-6 是「仅用该版本传输 DNS 查询」，纯 v6 容器里 resolv.conf 常是
+    # 127.0.0.11 / 127.0.0.53 这类 v4 stub，会直接失败；故空结果再不带版本重试一次
+    out=$(dig +short "-$IP_VER" "$host" "$qtype" 2>/dev/null | grep -E '^[0-9a-fA-F:.]+$' | head -1)
+    if [ -z "$out" ]; then
+      out=$(dig +short "$host" "$qtype" 2>/dev/null | grep -E '^[0-9a-fA-F:.]+$' | head -1)
+    fi
   fi
   if [ -z "$out" ] && command -v nslookup >/dev/null 2>&1; then
     out=$(nslookup "-type=$([ "$IP_VER" -eq 6 ] && echo AAAA || echo A)" "$host" 2>/dev/null \
@@ -237,7 +250,13 @@ LOCAL_DNS_IP=$(resolve_host www.instagram.com)
 DNS_VERDICT=""; DNS_DETAIL=""
 if [ -z "$LOCAL_DNS_IP" ]; then
   DNS_VERDICT="UNKNOWN"; DNS_DETAIL="DNS 解析失败"
-elif [ "$IP_VER" -eq 4 ] && is_private_v4 "$LOCAL_DNS_IP"; then
+elif [ "$IP_VER" -eq 6 ]; then
+  if is_private_v6 "$LOCAL_DNS_IP"; then
+    DNS_VERDICT="VIADNS"; DNS_DETAIL="解析到内网 IPv6 $LOCAL_DNS_IP"
+  else
+    DNS_VERDICT="NATIVE"; DNS_DETAIL="公网 IP $LOCAL_DNS_IP"
+  fi
+elif is_private_v4 "$LOCAL_DNS_IP"; then
   DNS_VERDICT="VIADNS"; DNS_DETAIL="解析到非公网 IP $LOCAL_DNS_IP（DNS 解锁 / fake-ip）"
 else
   DNS_VERDICT="NATIVE"; DNS_DETAIL="公网 IP $LOCAL_DNS_IP"
@@ -249,14 +268,28 @@ WILD_IP=$(resolve_host "test$RANDOM$RANDOM.www.instagram.com")
 B_ST=""; B_LABEL=""; B_REGION=""; B_NOTE=""; EGRESS_IP=""; EGRESS_LOC=""
 DOH_USED=""; REAL_IP=""; DOH_SET=""; DNS_REWRITTEN=0
 
+doh_endpoints() {        # doh_endpoints → 每行一个 DoH 端点；doh_answers 与 --doh-url 共用这一份，防两处漂移
+  [ -n "$DOH_URL" ] && printf '%s\n' "$DOH_URL"
+  if [ "$IP_VER" -eq 6 ]; then
+    # 末位那条 v4 端点是给有 NAT64 的环境兜底用的，保留
+    printf '%s\n' "https://[2606:4700:4700::1111]/dns-query" \
+                  "https://[2001:4860:4860::8888]/dns-query" \
+                  "https://1.1.1.1/dns-query"
+  else
+    printf '%s\n' "https://1.1.1.1/dns-query" "https://dns.google/resolve"
+  fi
+}
+
 doh_answers() {          # doh_answers <host> <A|AAAA> → 每行一个 IP
   local host="$1" typ="$2" ep out ips
-  for ep in ${DOH_URL:+"$DOH_URL"} "https://1.1.1.1/dns-query" "https://dns.google/resolve"; do
+  # 逐行读而不是词分割：v6 字面量里的方括号不能被当成 glob
+  while IFS= read -r ep; do
+    [ -n "$ep" ] || continue
     out=$(http_get "${ep}?name=${host}&type=${typ}" "accept: application/dns-json")
     [ -z "$out" ] && continue
     ips=$(printf '%s' "$out" | grep -o '"data": *"[0-9a-fA-F.:]*"' | sed 's/.*"\([0-9a-fA-F.:]*\)"$/\1/')
     if [ -n "$ips" ]; then printf '%s\n' "$ips"; return 0; fi
-  done
+  done < <(doh_endpoints)
   return 1
 }
 
@@ -272,8 +305,6 @@ hosts_override_on() {    # hosts_override_on <ip> —— 临时把域名钉到�
 
 if [ -n "$PROXY" ]; then
   B_NOTE="已指定代理，无法绕过代理自身解析，跳过通道 B"
-elif [ "$IP_VER" -eq 6 ]; then
-  B_NOTE="IPv6 模式下不做通道 B（DoH 走 v4 更可靠）"
 elif [ "$MODE_DIRECT" = "never" ]; then
   B_NOTE="已用 -N 关闭通道 B"
 elif [ -n "$IN_HTML" ] && [ "$EXPLICIT_A" -eq 0 ]; then
@@ -288,18 +319,26 @@ else
 
   if [ "$HAVE_CURL" -eq 1 ]; then
     # B1. curl 自带 DoH：整条重定向链都走 DoH
-    DOH_TRY="${DOH_URL:-https://1.1.1.1/dns-query}"
+    # 默认值与重试值都从 doh_endpoints 取前两条（mapfile 逐行读，方括号不当 glob）
+    mapfile -t DOH_EPS < <(doh_endpoints)
+    DOH_TRY="${DOH_EPS[0]:-}"
+    DOH_RETRY="${DOH_EPS[1]:-}"
     fetch_html "$IG_URL" "$HTML2" --doh-url "$DOH_TRY"
-    if [ "$LAST_RC" -ne 0 ] && [ -z "$DOH_URL" ]; then
-      DOH_TRY="https://dns.google/resolve"
+    if [ "$LAST_RC" -ne 0 ] && [ -z "$DOH_URL" ] && [ -n "$DOH_RETRY" ]; then
+      DOH_TRY="$DOH_RETRY"
       fetch_html "$IG_URL" "$HTML2" --doh-url "$DOH_TRY"
     fi
     if [ "$LAST_RC" -eq 0 ]; then
       DOH_USED="$DOH_TRY"
     elif [ -n "$REAL_IP" ]; then
       # B2. 退回手工 DoH 解析 + --resolve 固定解析
+      # v6 字面量 curl 要求方括号包裹：--resolve "host:443:[ip]"；v4 保持原样
       DOH_USED="manual-doh → $REAL_IP"
-      fetch_html "$IG_URL" "$HTML2" --resolve "www.instagram.com:443:${REAL_IP}"
+      case "$REAL_IP" in
+        *:*) RESOLVE_ARG="www.instagram.com:443:[${REAL_IP}]" ;;
+        *)   RESOLVE_ARG="www.instagram.com:443:${REAL_IP}" ;;
+      esac
+      fetch_html "$IG_URL" "$HTML2" --resolve "$RESOLVE_ARG"
     fi
   else
     # B1'. wget 没有 --resolve / --doh-url，只能临时改 hosts 固定解析
@@ -318,8 +357,13 @@ else
     classify_ig "$HTML2"
     B_ST="$ST"; B_LABEL="$ST_LABEL"; B_REGION="$REGION"
     [ "$RAW" -eq 1 ] && cp "$HTML2" ./meta-instagram.direct.html 2>/dev/null
-    # B3. Cloudflare 视角的真实出口（纯 IP 访问，不需要 DNS）
-    TRACE=$(http_get "https://1.1.1.1/cdn-cgi/trace")
+    # B3. Cloudflare 视角的真实出口（纯 IP 访问，不需要 DNS；v6 走证书 SAN 里的 v6 字面量）
+    if [ "$IP_VER" -eq 6 ]; then
+      TRACE_URL="https://[2606:4700:4700::1111]/cdn-cgi/trace"
+    else
+      TRACE_URL="https://1.1.1.1/cdn-cgi/trace"
+    fi
+    TRACE=$(http_get "$TRACE_URL")
     EGRESS_IP=$(printf '%s' "$TRACE" | sed -n 's/^ip=//p' | head -1)
     EGRESS_LOC=$(printf '%s' "$TRACE" | sed -n 's/^loc=//p' | head -1)
     # B4. 本地解析不在官方解析集且两路地区不同 → 确认是 DNS 改写
@@ -351,6 +395,13 @@ if [ -n "$B_ST" ]; then
   fi
 fi
 
+# curl 连接失败时会给出 "000"（带前导零 → 非法 JSON 数字），统一成十进制整数
+HTTP_CODE_JSON=0
+case "$HTTP_CODE" in
+  ''|*[!0-9]*) ;;
+  *) HTTP_CODE_JSON=$((10#$HTTP_CODE)) ;;
+esac
+
 # ---------- 输出 ----------
 if [ "$JSON" -eq 1 ]; then
   esc() { printf '%s' "${1//\"/\\\"}"; }
@@ -365,7 +416,7 @@ if [ "$JSON" -eq 1 ]; then
     "unlock_type": "$(esc "$DNS_VERDICT")",
     "dns_detail": "$(esc "$DNS_DETAIL")",
     "dns_rewritten": $([ "$DNS_REWRITTEN" -eq 1 ] && echo true || echo false),
-    "http_code": ${HTTP_CODE:-0}
+    "http_code": $HTTP_CODE_JSON
   },
   "direct": {
     "ran": $([ -n "$B_ST" ] && echo true || echo false),
