@@ -49,6 +49,43 @@ LOCATE_FAMILY_OVERRIDE="${LOCATE_FAMILY_OVERRIDE:-}"
 
 IG_URL="https://www.instagram.com/"
 
+# 用法文本（-h）。与文件头部注释保持同步：改一处必须同步另一处
+usage() {
+  cat <<'USAGE'
+=============================================================================
+meta-locate.sh  —  检测 Meta 侧的地区归属（Instagram 主信号 + 双通道对照）
+
+信号来源（实测出来的，不是猜的）：
+  Instagram 网页是 Meta 的 Polaris/Polymer SSR 框架渲染的，首屏 JSON 里带一个
+  PolarisSiteData 组件，字段就是边缘节点按客户端 IP 判定出的国家：
+
+    ["PolarisSiteData",[],{"country_code":"SG","device_id":"...",...},7365]
+
+  Facebook 用的是同一套框架，但该字段恒为 null；Threads / WhatsApp 干脆
+  没有这个字段。所以本脚本只请求 Instagram，不做 FB/Threads 探测。
+
+双通道（同 google-locate.sh 的思路）：
+  通道 A「本地解析」：系统 DNS 请求 —— DNS 解锁生效时走中继，地区=解锁商出口国
+  通道 B「直连」    ：DoH 取真实 IP 后直连 —— 地区=本机真实归属
+
+依赖：curl 或 wget 任一（自动选择）；解析用 dig/nslookup/getent 任一。
+      wget 模式下通道 B 需可写 /etc/hosts（即 root）；-6 模式 DoH 直连 Cloudflare/Google 的 v6 端点。
+
+用法：
+  ./meta-locate.sh               # 自动检测本机公网 v4/v6：两者都有时先后各测一遍；
+                                 #   只有一种时只测那一种；都没有时回退 IPv4
+  ./meta-locate.sh -N            # 只测通道 A
+  ./meta-locate.sh -D https://dns.google/resolve   # 指定 DoH
+  ./meta-locate.sh -6            # IPv6 双通道（通道 B 走 v6 DoH 端点，末位 v4 端点兜底 NAT64）
+  ./meta-locate.sh -x http://127.0.0.1:8080        # 走 HTTP 代理
+  ./meta-locate.sh -j            # JSON（v4/v6 都测时为 {"ipv4":{...},"ipv6":{...}}）
+  ./meta-locate.sh -r            # 保留 HTML 到 ./meta-instagram.{local,direct}.html
+                                 #   v4/v6 都测时文件名加 .v4/.v6：./meta-instagram.local.v4.html
+  ./meta-locate.sh -i page.html  # 离线分析已保存的 Instagram 首页
+=============================================================================
+USAGE
+}
+
 while getopts ":46x:i:D:jaNrh" opt; do
   case "$opt" in
     4) IP_VER=4; IP_VER_SET=1 ;;
@@ -60,7 +97,7 @@ while getopts ":46x:i:D:jaNrh" opt; do
     a) MODE_DIRECT="always"; EXPLICIT_A=1 ;;
     N) MODE_DIRECT="never" ;;
     r) RAW=1 ;;
-    h) sed -n '2,32p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    h) usage; exit 0 ;;
     *) echo "未知参数，-h 查看用法" >&2; exit 2 ;;
   esac
 done

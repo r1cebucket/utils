@@ -44,6 +44,40 @@ HOSTS_FILE="${HOSTS_FILE:-/etc/hosts}"
 # 调试/测试用：强制检测结果（"4" / "6" / "4 6"），非空时覆盖自动检测
 LOCATE_FAMILY_OVERRIDE="${LOCATE_FAMILY_OVERRIDE:-}"
 
+# 用法文本（-h）。与文件头部注释保持同步：改一处必须同步另一处
+usage() {
+  cat <<'USAGE'
+=============================================================================
+google-locate.sh  —  YouTube 地区归属检测：本地 DNS 通道 + 直连通道 双路对照
+
+原理（主体摘自 xykt/IPQuality 的 MediaUnlockTest_YouTube_Premium）：
+  1. 带伪装 cookie 请求 https://www.youtube.com/premium
+  2. 从返回 HTML 里抓 "contentRegion":"XX"  —— Google 边缘节点判定的地区
+  3. grep 关键字判断可用性：ad-free / not available in your country / google.cn
+  4. dig/nslookup 看域名是否被解析到私网地址 + 随机子域看是否通配符应答
+
+双通道（默认同时跑，结果并列输出）：
+  通道 A「本地解析」：系统 DNS 请求 —— DNS 解锁生效时走中继，地区=解锁商出口国
+  通道 B「直连」    ：DoH 取 Google 官方解析后直连 —— 地区=本机真实归属
+
+依赖：curl 或 wget 任一（自动选择，优先 curl）；解析用 dig/nslookup/getent 任一。
+      wget 模式下通道 B 需要可写 /etc/hosts（即 root）才能固定解析结果；-6 模式 DoH 直连 Cloudflare/Google 的 v6 端点。
+
+用法：
+  ./google-locate.sh             # 自动检测本机公网 v4/v6：两者都有时先后各测一遍；
+                                 #   只有一种时只测那一种；都没有时回退 IPv4
+  ./google-locate.sh -N          # 只测通道 A（省一次请求）
+  ./google-locate.sh -D https://dns.google/resolve    # 指定 DoH 服务器
+  ./google-locate.sh -6          # IPv6 双通道（通道 B 走 v6 DoH 端点，末位 v4 端点兜底 NAT64）
+  ./google-locate.sh -x http://127.0.0.1:8080         # 走 HTTP 代理（不做通道 B）
+  ./google-locate.sh -j          # 输出 JSON（v4/v6 都测时为 {"ipv4":{...},"ipv6":{...}}）
+  ./google-locate.sh -r          # 保留原始 HTML 到 ./yt-premium.{local,direct}.html
+                                 #   v4/v6 都测时文件名加 .v4/.v6：./yt-premium.local.v4.html
+  ./google-locate.sh -i page.html  # 离线分析已保存的 HTML（加 -a 才跑通道 B）
+=============================================================================
+USAGE
+}
+
 while getopts ":46x:i:D:jaNrh" opt; do
   case "$opt" in
     4) IP_VER=4; IP_VER_SET=1 ;;
@@ -55,7 +89,7 @@ while getopts ":46x:i:D:jaNrh" opt; do
     a) MODE_DIRECT="always"; EXPLICIT_A=1 ;;
     N) MODE_DIRECT="never" ;;
     r) RAW=1 ;;
-    h) sed -n '2,29p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    h) usage; exit 0 ;;
     *) echo "未知参数，-h 查看用法" >&2; exit 2 ;;
   esac
 done
