@@ -19,19 +19,22 @@
 #       wget 模式下通道 B 需可写 /etc/hosts（即 root）；-6 模式 DoH 直连 Cloudflare/Google 的 v6 端点。
 #
 # 用法：
-#   ./meta-locate.sh               # 默认 IPv4，两路都测
+#   ./meta-locate.sh               # 自动检测本机公网 v4/v6：两者都有时先后各测一遍；
+#                                  #   只有一种时只测那一种；都没有时回退 IPv4
 #   ./meta-locate.sh -N            # 只测通道 A
 #   ./meta-locate.sh -D https://dns.google/resolve   # 指定 DoH
 #   ./meta-locate.sh -6            # IPv6 双通道（通道 B 走 v6 DoH 端点，末位 v4 端点兜底 NAT64）
 #   ./meta-locate.sh -x http://127.0.0.1:8080        # 走 HTTP 代理
-#   ./meta-locate.sh -j            # JSON
+#   ./meta-locate.sh -j            # JSON（v4/v6 都测时为 {"ipv4":{...},"ipv6":{...}}）
 #   ./meta-locate.sh -r            # 保留 HTML 到 ./meta-instagram.{local,direct}.html
+#                                  #   v4/v6 都测时文件名加 .v4/.v6：./meta-instagram.local.v4.html
 #   ./meta-locate.sh -i page.html  # 离线分析已保存的 Instagram 首页
 # =============================================================================
 
 set -uo pipefail
 
 IP_VER=4
+IP_VER_SET=0
 PROXY=""
 JSON=0
 RAW=0
@@ -41,13 +44,52 @@ MODE_DIRECT="always"
 EXPLICIT_A=0
 DOH_URL=""
 HOSTS_FILE="${HOSTS_FILE:-/etc/hosts}"
+# 调试/测试用：强制检测结果（"4" / "6" / "4 6"），非空时覆盖自动检测
+LOCATE_FAMILY_OVERRIDE="${LOCATE_FAMILY_OVERRIDE:-}"
 
 IG_URL="https://www.instagram.com/"
 
+# 用法文本（-h）。与文件头部注释保持同步：改一处必须同步另一处
+usage() {
+  cat <<'USAGE'
+=============================================================================
+meta-locate.sh  —  检测 Meta 侧的地区归属（Instagram 主信号 + 双通道对照）
+
+信号来源（实测出来的，不是猜的）：
+  Instagram 网页是 Meta 的 Polaris/Polymer SSR 框架渲染的，首屏 JSON 里带一个
+  PolarisSiteData 组件，字段就是边缘节点按客户端 IP 判定出的国家：
+
+    ["PolarisSiteData",[],{"country_code":"SG","device_id":"...",...},7365]
+
+  Facebook 用的是同一套框架，但该字段恒为 null；Threads / WhatsApp 干脆
+  没有这个字段。所以本脚本只请求 Instagram，不做 FB/Threads 探测。
+
+双通道（同 google-locate.sh 的思路）：
+  通道 A「本地解析」：系统 DNS 请求 —— DNS 解锁生效时走中继，地区=解锁商出口国
+  通道 B「直连」    ：DoH 取真实 IP 后直连 —— 地区=本机真实归属
+
+依赖：curl 或 wget 任一（自动选择）；解析用 dig/nslookup/getent 任一。
+      wget 模式下通道 B 需可写 /etc/hosts（即 root）；-6 模式 DoH 直连 Cloudflare/Google 的 v6 端点。
+
+用法：
+  ./meta-locate.sh               # 自动检测本机公网 v4/v6：两者都有时先后各测一遍；
+                                 #   只有一种时只测那一种；都没有时回退 IPv4
+  ./meta-locate.sh -N            # 只测通道 A
+  ./meta-locate.sh -D https://dns.google/resolve   # 指定 DoH
+  ./meta-locate.sh -6            # IPv6 双通道（通道 B 走 v6 DoH 端点，末位 v4 端点兜底 NAT64）
+  ./meta-locate.sh -x http://127.0.0.1:8080        # 走 HTTP 代理
+  ./meta-locate.sh -j            # JSON（v4/v6 都测时为 {"ipv4":{...},"ipv6":{...}}）
+  ./meta-locate.sh -r            # 保留 HTML 到 ./meta-instagram.{local,direct}.html
+                                 #   v4/v6 都测时文件名加 .v4/.v6：./meta-instagram.local.v4.html
+  ./meta-locate.sh -i page.html  # 离线分析已保存的 Instagram 首页
+=============================================================================
+USAGE
+}
+
 while getopts ":46x:i:D:jaNrh" opt; do
   case "$opt" in
-    4) IP_VER=4 ;;
-    6) IP_VER=6 ;;
+    4) IP_VER=4; IP_VER_SET=1 ;;
+    6) IP_VER=6; IP_VER_SET=1 ;;
     x) PROXY="$OPTARG" ;;
     i) IN_HTML="$OPTARG" ;;
     D) DOH_URL="$OPTARG" ;;
@@ -55,7 +97,7 @@ while getopts ":46x:i:D:jaNrh" opt; do
     a) MODE_DIRECT="always"; EXPLICIT_A=1 ;;
     N) MODE_DIRECT="never" ;;
     r) RAW=1 ;;
-    h) sed -n '2,30p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    h) usage; exit 0 ;;
     *) echo "未知参数，-h 查看用法" >&2; exit 2 ;;
   esac
 done
@@ -88,6 +130,96 @@ if [ -n "$PROXY" ]; then
   esac
 fi
 
+# ---------- 公网协议族自动检测 ----------
+is_private_v4() {
+  case "$1" in
+    10.*|127.*|0.*|192.168.*|169.254.*) return 0 ;;
+    172.1[6-9].*|172.2[0-9].*|172.3[01].*) return 0 ;;
+    100.6[4-9].*|100.[7-9][0-9].*|100.1[01][0-9].*|100.12[0-7].*) return 0 ;;
+    198.1[89].*) return 0 ;;   # RFC2544 benchmark 段，clash fake-ip / DNS 解锁常用
+    *) return 1 ;;
+  esac
+}
+
+is_private_v6() {
+  case "${1,,}" in
+    ::1|fe80:*|fc*|fd*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+# 出口探测：直连 Cloudflare trace 读 ip= 行；busybox wget 不能强制协议族
+egress_family_present() {  # egress_family_present <4|6>
+  local fam="$1" url ip
+  if [ "$fam" -eq 6 ]; then
+    url="https://[2606:4700:4700::1111]/cdn-cgi/trace"
+  else
+    url="https://1.1.1.1/cdn-cgi/trace"
+  fi
+  if [ "$HAVE_CURL" -eq 1 ]; then
+    ip=$(curl -s --max-time 5 "-$fam" "$url" 2>/dev/null | sed -n 's/^ip=//p' | head -1)
+  elif [ "$WGET_BUSYBOX" -eq 0 ]; then
+    ip=$(wget -q -T 5 "-$fam" -O - "$url" 2>/dev/null | sed -n 's/^ip=//p' | head -1)
+  else
+    return 1   # busybox wget 无法指定 -4/-6，视为不存在
+  fi
+  [ -n "$ip" ] || return 1
+  if [ "$fam" -eq 6 ]; then
+    is_private_v6 "$ip" && return 1
+  else
+    is_private_v4 "$ip" && return 1
+  fi
+  return 0
+}
+
+# 先看本机全局地址，没有则回退到真实出口探测
+detect_family() {         # detect_family <4|6> → 有公网地址则返回 0
+  local fam="$1" a found=0
+  if command -v ip >/dev/null 2>&1; then
+    while IFS= read -r a; do
+      a="${a%%/*}"
+      [ -n "$a" ] || continue
+      if [ "$fam" -eq 6 ]; then
+        is_private_v6 "$a" || { found=1; break; }
+      else
+        is_private_v4 "$a" || { found=1; break; }
+      fi
+    done < <(ip -o -"$fam" addr show scope global 2>/dev/null \
+             | awk '{for(i=1;i<=NF;i++) if($i=="inet"||$i=="inet6") print $(i+1)}')
+    [ "$found" -eq 1 ] && return 0
+  fi
+  egress_family_present "$fam"
+}
+
+# 仅在未显式指定协议族/代理/离线分析时自动选择；-j、-N 仍照常自动选择
+AUTO_SELECT=1
+[ "$IP_VER_SET" -eq 1 ] && AUTO_SELECT=0
+[ -n "$PROXY" ] && AUTO_SELECT=0
+[ -n "$IN_HTML" ] && AUTO_SELECT=0
+
+DUAL=0
+if [ "$AUTO_SELECT" -eq 1 ]; then
+  # 调试/测试用：LOCATE_FAMILY_OVERRIDE 非空时直接替换检测结果（"4" / "6" / "4 6"）
+  FAMILIES="$LOCATE_FAMILY_OVERRIDE"
+  if [ -z "$FAMILIES" ]; then
+    detect_family 4 && FAMILIES="4"
+    detect_family 6 && FAMILIES="${FAMILIES:+$FAMILIES }6"
+  fi
+
+  case "$FAMILIES" in
+    "4 6"|"6 4") DUAL=1 ;;
+    "4") IP_VER=4 ;;
+    "6") IP_VER=6 ;;
+    ""|*)
+      # 一种都没有（或未知值）：保持原 IPv4 行为，仅提示一次
+      if [ -z "$FAMILIES" ]; then
+        echo "提示：未检测到公网 v4/v6，回退 IPv4 检测" >&2
+      fi
+      IP_VER=4
+      ;;
+  esac
+fi
+
 UA="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
 # Instagram 对裸请求会返 400 或只给一段登录墙，下面是拿到 SSR 首屏所需的最小头集
 H_ACCEPT="text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8"
@@ -96,6 +228,8 @@ H_LANG="en-US,en;q=0.9"
 TMPDIR_D="${TMPDIR:-/tmp}"
 HTML1="$(mktemp "$TMPDIR_D/meta-locate.XXXXXX.1.html")"
 HTML2="$(mktemp "$TMPDIR_D/meta-locate.XXXXXX.2.html")"
+JSON4=""
+JSON6=""
 HOSTS_BAK=""
 HOSTS_ADDED=0
 
@@ -104,12 +238,11 @@ hosts_override_off() {
     cat "$HOSTS_BAK" > "$HOSTS_FILE" 2>/dev/null
   fi
   HOSTS_ADDED=0
+  [ -n "$HOSTS_BAK" ] && rm -f "$HOSTS_BAK"
+  HOSTS_BAK=""
 }
-cleanup() { hosts_override_off; rm -f "$HTML1" "$HTML2" ${HOSTS_BAK:+"$HOSTS_BAK"}; }
+cleanup() { hosts_override_off; rm -f "$HTML1" "$HTML2" ${JSON4:+"$JSON4"} ${JSON6:+"$JSON6"} ${HOSTS_BAK:+"$HOSTS_BAK"}; }
 trap cleanup EXIT INT TERM
-
-CURL_OPTS=(-sSL --max-time "$TIMEOUT" "-$IP_VER")
-[ -n "$PROXY" ] && CURL_OPTS+=(--proxy "$PROXY")
 
 LAST_RC=0
 LAST_CODE=0
@@ -189,6 +322,14 @@ classify_ig() {          # classify_ig <file> → ST / ST_LABEL / REGION
   fi
 }
 
+probe_family() {         # probe_family <4|6>
+  IP_VER="$1"
+  CURL_OPTS=(-sSL --max-time "$TIMEOUT" "-$IP_VER")
+  [ -n "$PROXY" ] && CURL_OPTS+=(--proxy "$PROXY")
+  # 两族共用临时文件：清空，避免上一次的内容让失败的一族报出旧 html_size
+  : > "$HTML1" 2>/dev/null
+  : > "$HTML2" 2>/dev/null
+
 # ---------- 通道 A：本地解析 ----------
 if [ -n "$IN_HTML" ]; then
   [ -r "$IN_HTML" ] || { echo "读不到文件: $IN_HTML" >&2; exit 2; }
@@ -201,26 +342,9 @@ classify_ig "$HTML1"
 A_ST="$ST"; A_LABEL="$ST_LABEL"; A_REGION="$REGION"
 HTTP_CODE=$LAST_CODE
 HTML_SIZE=$(wc -c < "$HTML1" 2>/dev/null | tr -d ' '); HTML_SIZE=${HTML_SIZE:-0}
-[ "$RAW" -eq 1 ] && cp "$HTML1" ./meta-instagram.local.html 2>/dev/null
+[ "$RAW" -eq 1 ] && cp "$HTML1" "./meta-instagram.local${LOCATE_RAW_SUFFIX:-}.html" 2>/dev/null
 
 # ---------- 本地解析是否被改写 ----------
-is_private_v4() {
-  case "$1" in
-    10.*|127.*|0.*|192.168.*|169.254.*) return 0 ;;
-    172.1[6-9].*|172.2[0-9].*|172.3[01].*) return 0 ;;
-    100.6[4-9].*|100.[7-9][0-9].*|100.1[01][0-9].*|100.12[0-7].*) return 0 ;;
-    198.1[89].*) return 0 ;;
-    *) return 1 ;;
-  esac
-}
-
-is_private_v6() {         # 与 google-locate.sh 一致；v6 十六进制大小写都可能，先转小写
-  case "${1,,}" in
-    ::1|fe80:*|fc*|fd*) return 0 ;;
-    *) return 1 ;;
-  esac
-}
-
 resolve_host() {
   local host="$1" out="" qtype
   qtype="$([ "$IP_VER" -eq 6 ] && echo AAAA || echo A)"
@@ -353,7 +477,7 @@ else
   if [ -n "$DOH_USED" ]; then
     classify_ig "$HTML2"
     B_ST="$ST"; B_LABEL="$ST_LABEL"; B_REGION="$REGION"
-    [ "$RAW" -eq 1 ] && cp "$HTML2" ./meta-instagram.direct.html 2>/dev/null
+    [ "$RAW" -eq 1 ] && cp "$HTML2" "./meta-instagram.direct${LOCATE_RAW_SUFFIX:-}.html" 2>/dev/null
     # B3. Cloudflare 视角的真实出口（纯 IP 访问，不需要 DNS；v6 走证书 SAN 里的 v6 字面量）
     if [ "$IP_VER" -eq 6 ]; then
       TRACE_URL="https://[2606:4700:4700::1111]/cdn-cgi/trace"
@@ -430,7 +554,7 @@ if [ "$JSON" -eq 1 ]; then
   "verdict": "$(esc "$VERDICT")"
 }
 EOF
-  exit 0
+  return 0
 fi
 
 echo
@@ -453,3 +577,21 @@ loc_line() {             # loc_line <标签> <地区> <状态文案> <未执行�
 loc_line "Local DNS" "$A_REGION" "$A_LABEL" ""
 loc_line "DoH" "$B_REGION" "$B_LABEL" "$B_NOTE"
 echo
+}
+
+if [ "$DUAL" -eq 1 ]; then
+  if [ "$JSON" -eq 1 ]; then
+    JSON4=$(mktemp "$TMPDIR_D/meta-locate-json.XXXXXX.4") || exit 2
+    JSON6=$(mktemp "$TMPDIR_D/meta-locate-json.XXXXXX.6") || exit 2
+    LOCATE_RAW_SUFFIX=".v4"; probe_family 4 > "$JSON4"
+    LOCATE_RAW_SUFFIX=".v6"; probe_family 6 > "$JSON6"
+    printf '{\n  "ipv4": %s,\n  "ipv6": %s\n}\n' "$(cat "$JSON4")" "$(cat "$JSON6")"
+    exit 0
+  fi
+  LOCATE_RAW_SUFFIX=".v4"; probe_family 4
+  LOCATE_RAW_SUFFIX=".v6"; probe_family 6
+  exit 0
+fi
+
+LOCATE_RAW_SUFFIX=""
+probe_family "$IP_VER"

@@ -16,19 +16,22 @@
 #       wget 模式下通道 B 需要可写 /etc/hosts（即 root）才能固定解析结果；-6 模式 DoH 直连 Cloudflare/Google 的 v6 端点。
 #
 # 用法：
-#   ./google-locate.sh             # 默认 IPv4，两路都测
+#   ./google-locate.sh             # 自动检测本机公网 v4/v6：两者都有时先后各测一遍；
+#                                  #   只有一种时只测那一种；都没有时回退 IPv4
 #   ./google-locate.sh -N          # 只测通道 A（省一次请求）
 #   ./google-locate.sh -D https://dns.google/resolve    # 指定 DoH 服务器
 #   ./google-locate.sh -6          # IPv6 双通道（通道 B 走 v6 DoH 端点，末位 v4 端点兜底 NAT64）
 #   ./google-locate.sh -x http://127.0.0.1:8080         # 走 HTTP 代理（不做通道 B）
-#   ./google-locate.sh -j          # 输出 JSON
+#   ./google-locate.sh -j          # 输出 JSON（v4/v6 都测时为 {"ipv4":{...},"ipv6":{...}}）
 #   ./google-locate.sh -r          # 保留原始 HTML 到 ./yt-premium.{local,direct}.html
+#                                  #   v4/v6 都测时文件名加 .v4/.v6：./yt-premium.local.v4.html
 #   ./google-locate.sh -i page.html  # 离线分析已保存的 HTML（加 -a 才跑通道 B）
 # =============================================================================
 
 set -uo pipefail
 
 IP_VER=4
+IP_VER_SET=0
 PROXY=""
 JSON=0
 RAW=0
@@ -38,11 +41,47 @@ MODE_DIRECT="always"     # always / never
 EXPLICIT_A=0
 DOH_URL=""
 HOSTS_FILE="${HOSTS_FILE:-/etc/hosts}"
+# 调试/测试用：强制检测结果（"4" / "6" / "4 6"），非空时覆盖自动检测
+LOCATE_FAMILY_OVERRIDE="${LOCATE_FAMILY_OVERRIDE:-}"
+
+# 用法文本（-h）。与文件头部注释保持同步：改一处必须同步另一处
+usage() {
+  cat <<'USAGE'
+=============================================================================
+google-locate.sh  —  YouTube 地区归属检测：本地 DNS 通道 + 直连通道 双路对照
+
+原理（主体摘自 xykt/IPQuality 的 MediaUnlockTest_YouTube_Premium）：
+  1. 带伪装 cookie 请求 https://www.youtube.com/premium
+  2. 从返回 HTML 里抓 "contentRegion":"XX"  —— Google 边缘节点判定的地区
+  3. grep 关键字判断可用性：ad-free / not available in your country / google.cn
+  4. dig/nslookup 看域名是否被解析到私网地址 + 随机子域看是否通配符应答
+
+双通道（默认同时跑，结果并列输出）：
+  通道 A「本地解析」：系统 DNS 请求 —— DNS 解锁生效时走中继，地区=解锁商出口国
+  通道 B「直连」    ：DoH 取 Google 官方解析后直连 —— 地区=本机真实归属
+
+依赖：curl 或 wget 任一（自动选择，优先 curl）；解析用 dig/nslookup/getent 任一。
+      wget 模式下通道 B 需要可写 /etc/hosts（即 root）才能固定解析结果；-6 模式 DoH 直连 Cloudflare/Google 的 v6 端点。
+
+用法：
+  ./google-locate.sh             # 自动检测本机公网 v4/v6：两者都有时先后各测一遍；
+                                 #   只有一种时只测那一种；都没有时回退 IPv4
+  ./google-locate.sh -N          # 只测通道 A（省一次请求）
+  ./google-locate.sh -D https://dns.google/resolve    # 指定 DoH 服务器
+  ./google-locate.sh -6          # IPv6 双通道（通道 B 走 v6 DoH 端点，末位 v4 端点兜底 NAT64）
+  ./google-locate.sh -x http://127.0.0.1:8080         # 走 HTTP 代理（不做通道 B）
+  ./google-locate.sh -j          # 输出 JSON（v4/v6 都测时为 {"ipv4":{...},"ipv6":{...}}）
+  ./google-locate.sh -r          # 保留原始 HTML 到 ./yt-premium.{local,direct}.html
+                                 #   v4/v6 都测时文件名加 .v4/.v6：./yt-premium.local.v4.html
+  ./google-locate.sh -i page.html  # 离线分析已保存的 HTML（加 -a 才跑通道 B）
+=============================================================================
+USAGE
+}
 
 while getopts ":46x:i:D:jaNrh" opt; do
   case "$opt" in
-    4) IP_VER=4 ;;
-    6) IP_VER=6 ;;
+    4) IP_VER=4; IP_VER_SET=1 ;;
+    6) IP_VER=6; IP_VER_SET=1 ;;
     x) PROXY="$OPTARG" ;;
     i) IN_HTML="$OPTARG" ;;
     D) DOH_URL="$OPTARG" ;;
@@ -50,7 +89,7 @@ while getopts ":46x:i:D:jaNrh" opt; do
     a) MODE_DIRECT="always"; EXPLICIT_A=1 ;;
     N) MODE_DIRECT="never" ;;
     r) RAW=1 ;;
-    h) sed -n '2,27p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    h) usage; exit 0 ;;
     *) echo "未知参数，-h 查看用法" >&2; exit 2 ;;
   esac
 done
@@ -86,6 +125,96 @@ if [ -n "$PROXY" ]; then
   esac
 fi
 
+# ---------- 公网协议族自动检测 ----------
+is_private_v4() {
+  case "$1" in
+    10.*|127.*|0.*|192.168.*|169.254.*) return 0 ;;
+    172.1[6-9].*|172.2[0-9].*|172.3[01].*) return 0 ;;
+    100.6[4-9].*|100.[7-9][0-9].*|100.1[01][0-9].*|100.12[0-7].*) return 0 ;;
+    198.1[89].*) return 0 ;;   # RFC2544 benchmark 段，clash fake-ip / DNS 解锁常用
+    *) return 1 ;;
+  esac
+}
+
+is_private_v6() {
+  case "${1,,}" in
+    ::1|fe80:*|fc*|fd*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+# 出口探测：直连 Cloudflare trace 读 ip= 行；busybox wget 不能强制协议族
+egress_family_present() {  # egress_family_present <4|6>
+  local fam="$1" url ip
+  if [ "$fam" -eq 6 ]; then
+    url="https://[2606:4700:4700::1111]/cdn-cgi/trace"
+  else
+    url="https://1.1.1.1/cdn-cgi/trace"
+  fi
+  if [ "$HAVE_CURL" -eq 1 ]; then
+    ip=$(curl -s --max-time 5 "-$fam" "$url" 2>/dev/null | sed -n 's/^ip=//p' | head -1)
+  elif [ "$WGET_BUSYBOX" -eq 0 ]; then
+    ip=$(wget -q -T 5 "-$fam" -O - "$url" 2>/dev/null | sed -n 's/^ip=//p' | head -1)
+  else
+    return 1   # busybox wget 无法指定 -4/-6，视为不存在
+  fi
+  [ -n "$ip" ] || return 1
+  if [ "$fam" -eq 6 ]; then
+    is_private_v6 "$ip" && return 1
+  else
+    is_private_v4 "$ip" && return 1
+  fi
+  return 0
+}
+
+# 先看本机全局地址，没有则回退到真实出口探测
+detect_family() {         # detect_family <4|6> → 有公网地址则返回 0
+  local fam="$1" a found=0
+  if command -v ip >/dev/null 2>&1; then
+    while IFS= read -r a; do
+      a="${a%%/*}"
+      [ -n "$a" ] || continue
+      if [ "$fam" -eq 6 ]; then
+        is_private_v6 "$a" || { found=1; break; }
+      else
+        is_private_v4 "$a" || { found=1; break; }
+      fi
+    done < <(ip -o -"$fam" addr show scope global 2>/dev/null \
+             | awk '{for(i=1;i<=NF;i++) if($i=="inet"||$i=="inet6") print $(i+1)}')
+    [ "$found" -eq 1 ] && return 0
+  fi
+  egress_family_present "$fam"
+}
+
+# 仅在未显式指定协议族/代理/离线分析时自动选择；-j、-N 仍照常自动选择
+AUTO_SELECT=1
+[ "$IP_VER_SET" -eq 1 ] && AUTO_SELECT=0
+[ -n "$PROXY" ] && AUTO_SELECT=0
+[ -n "$IN_HTML" ] && AUTO_SELECT=0
+
+DUAL=0
+if [ "$AUTO_SELECT" -eq 1 ]; then
+  # 调试/测试用：LOCATE_FAMILY_OVERRIDE 非空时直接替换检测结果（"4" / "6" / "4 6"）
+  FAMILIES="$LOCATE_FAMILY_OVERRIDE"
+  if [ -z "$FAMILIES" ]; then
+    detect_family 4 && FAMILIES="4"
+    detect_family 6 && FAMILIES="${FAMILIES:+$FAMILIES }6"
+  fi
+
+  case "$FAMILIES" in
+    "4 6"|"6 4") DUAL=1 ;;
+    "4") IP_VER=4 ;;
+    "6") IP_VER=6 ;;
+    ""|*)
+      # 一种都没有（或未知值）：保持原 IPv4 行为，仅提示一次
+      if [ -z "$FAMILIES" ]; then
+        echo "提示：未检测到公网 v4/v6，回退 IPv4 检测" >&2
+      fi
+      IP_VER=4
+      ;;
+  esac
+fi
+
 UA="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
 # CONSENT 必带：欧盟出口不带它会返回 cookie 墙页，拿不到正文
 # 其余 cookie 只为稳定会话；地区判定只认边缘节点按 IP 写入的 contentRegion，与 PREF 的 tz 无关
@@ -95,6 +224,8 @@ YT_URL="https://www.youtube.com/premium"
 TMPDIR_D="${TMPDIR:-/tmp}"
 HTML1="$(mktemp "$TMPDIR_D/yt-unlock.XXXXXX.1.html")"
 HTML2="$(mktemp "$TMPDIR_D/yt-unlock.XXXXXX.2.html")"
+JSON4=""
+JSON6=""
 HOSTS_BAK=""
 HOSTS_ADDED=0
 
@@ -103,15 +234,14 @@ hosts_override_off() {
     cat "$HOSTS_BAK" > "$HOSTS_FILE" 2>/dev/null
   fi
   HOSTS_ADDED=0
+  [ -n "$HOSTS_BAK" ] && rm -f "$HOSTS_BAK"
+  HOSTS_BAK=""
 }
 cleanup() {
   hosts_override_off
-  rm -f "$HTML1" "$HTML2" ${HOSTS_BAK:+"$HOSTS_BAK"}
+  rm -f "$HTML1" "$HTML2" ${JSON4:+"$JSON4"} ${JSON6:+"$JSON6"} ${HOSTS_BAK:+"$HOSTS_BAK"}
 }
 trap cleanup EXIT INT TERM
-
-CURL_OPTS=(-sSL --max-time "$TIMEOUT" "-$IP_VER")
-[ -n "$PROXY" ] && CURL_OPTS+=(--proxy "$PROXY")
 
 # ---------- 传输抽象 ----------
 LAST_RC=0
@@ -181,6 +311,14 @@ classify_html() {        # classify_html <html文件>
   [ -z "$REGION" ] && REGION=$(grep -o '"countryCode":"[A-Z]\{2\}"' "$f" | tail -1 | sed 's/.*:"//; s/"$//')
 }
 
+probe_family() {         # probe_family <4|6>
+  IP_VER="$1"
+  CURL_OPTS=(-sSL --max-time "$TIMEOUT" "-$IP_VER")
+  [ -n "$PROXY" ] && CURL_OPTS+=(--proxy "$PROXY")
+  # 两族共用临时文件：清空，避免上一次的内容让失败的一族报出旧 html_size
+  : > "$HTML1" 2>/dev/null
+  : > "$HTML2" 2>/dev/null
+
 # ---------- 通道 A：本地解析 ----------
 if [ -n "$IN_HTML" ]; then
   if [ ! -r "$IN_HTML" ]; then echo "读不到文件: $IN_HTML" >&2; exit 2; fi
@@ -195,27 +333,10 @@ HTTP_CODE=$LAST_CODE
 HTML_SIZE=$(wc -c < "$HTML1" 2>/dev/null | tr -d ' '); HTML_SIZE=${HTML_SIZE:-0}
 
 if [ "$RAW" -eq 1 ]; then
-  cp "$HTML1" ./yt-premium.local.html 2>/dev/null && echo "通道 A HTML: ./yt-premium.local.html" >&2
+  cp "$HTML1" "./yt-premium.local${LOCATE_RAW_SUFFIX:-}.html" 2>/dev/null && echo "通道 A HTML: ./yt-premium.local${LOCATE_RAW_SUFFIX:-}.html" >&2
 fi
 
 # ---------- 判定本地解析是否被改写 ----------
-is_private_v4() {
-  case "$1" in
-    10.*|127.*|0.*|192.168.*|169.254.*) return 0 ;;
-    172.1[6-9].*|172.2[0-9].*|172.3[01].*) return 0 ;;
-    100.6[4-9].*|100.[7-9][0-9].*|100.1[01][0-9].*|100.12[0-7].*) return 0 ;;
-    198.1[89].*) return 0 ;;   # RFC2544 benchmark 段，clash fake-ip / DNS 解锁常用
-    *) return 1 ;;
-  esac
-}
-
-is_private_v6() {
-  case "${1,,}" in
-    ::1|fe80:*|fc*|fd*) return 0 ;;
-    *) return 1 ;;
-  esac
-}
-
 # 统一解析：优先 dig，其次 nslookup，最后 getent（glibc 自带，最通用）
 resolve_host() {
   local host="$1" out="" qtype
@@ -358,8 +479,8 @@ else
   if [ -n "$DOH_USED" ]; then
     classify_html "$HTML2"
     B_ST="$ST"; B_LABEL="$ST_LABEL"; B_REGION="$REGION"
-    [ "$RAW" -eq 1 ] && cp "$HTML2" ./yt-premium.direct.html 2>/dev/null \
-      && echo "通道 B HTML: ./yt-premium.direct.html" >&2
+    [ "$RAW" -eq 1 ] && cp "$HTML2" "./yt-premium.direct${LOCATE_RAW_SUFFIX:-}.html" 2>/dev/null \
+      && echo "通道 B HTML: ./yt-premium.direct${LOCATE_RAW_SUFFIX:-}.html" >&2
 
     # B3. Cloudflare 视角的真实出口（纯 IP 访问，不需要 DNS；v6 走证书 SAN 里的 v6 字面量）
     if [ "$IP_VER" -eq 6 ]; then
@@ -442,7 +563,7 @@ if [ "$JSON" -eq 1 ]; then
   "verdict": "$(esc "$VERDICT")"
 }
 EOF
-  exit 0
+  return 0
 fi
 
 echo
@@ -465,3 +586,21 @@ loc_line() {             # loc_line <标签> <地区> <状态文案> <未执行�
 loc_line "Local DNS" "$A_REGION" "$A_LABEL" ""
 loc_line "DoH" "$B_REGION" "$B_LABEL" "$B_NOTE"
 echo
+}
+
+if [ "$DUAL" -eq 1 ]; then
+  if [ "$JSON" -eq 1 ]; then
+    JSON4=$(mktemp "$TMPDIR_D/yt-locate-json.XXXXXX.4") || exit 2
+    JSON6=$(mktemp "$TMPDIR_D/yt-locate-json.XXXXXX.6") || exit 2
+    LOCATE_RAW_SUFFIX=".v4"; probe_family 4 > "$JSON4"
+    LOCATE_RAW_SUFFIX=".v6"; probe_family 6 > "$JSON6"
+    printf '{\n  "ipv4": %s,\n  "ipv6": %s\n}\n' "$(cat "$JSON4")" "$(cat "$JSON6")"
+    exit 0
+  fi
+  LOCATE_RAW_SUFFIX=".v4"; probe_family 4
+  LOCATE_RAW_SUFFIX=".v6"; probe_family 6
+  exit 0
+fi
+
+LOCATE_RAW_SUFFIX=""
+probe_family "$IP_VER"
