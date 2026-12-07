@@ -160,6 +160,7 @@ AUTO_SELECT=1
 [ -n "$PROXY" ] && AUTO_SELECT=0
 [ -n "$IN_HTML" ] && AUTO_SELECT=0
 
+DUAL=0
 if [ "$AUTO_SELECT" -eq 1 ]; then
   # 调试/测试用：LOCATE_FAMILY_OVERRIDE 非空时直接替换检测结果（"4" / "6" / "4 6"）
   FAMILIES="$LOCATE_FAMILY_OVERRIDE"
@@ -169,28 +170,7 @@ if [ "$AUTO_SELECT" -eq 1 ]; then
   fi
 
   case "$FAMILIES" in
-    "4 6"|"6 4")
-      # 两族都有：重跑自身，v4 在前 v6 在后；子进程带 -4/-6 不会递归
-      FWD=()
-      [ "$JSON" -eq 1 ] && FWD+=(-j)
-      [ "$RAW" -eq 1 ] && FWD+=(-r)
-      [ -n "$DOH_URL" ] && FWD+=(-D "$DOH_URL")
-      if [ "$MODE_DIRECT" = "never" ]; then FWD+=(-N)
-      elif [ "$EXPLICIT_A" -eq 1 ]; then FWD+=(-a); fi
-      if [ "$JSON" -eq 1 ]; then
-        export LOCATE_RAW_SUFFIX=".v4"
-        OUT4=$(bash "$0" -4 "${FWD[@]}")
-        export LOCATE_RAW_SUFFIX=".v6"
-        OUT6=$(bash "$0" -6 "${FWD[@]}")
-        printf '{\n  "ipv4": %s,\n  "ipv6": %s\n}\n' "$OUT4" "$OUT6"
-      else
-        export LOCATE_RAW_SUFFIX=".v4"
-        bash "$0" -4 "${FWD[@]}"
-        export LOCATE_RAW_SUFFIX=".v6"
-        bash "$0" -6 "${FWD[@]}"
-      fi
-      exit 0
-      ;;
+    "4 6"|"6 4") DUAL=1 ;;
     "4") IP_VER=4 ;;
     "6") IP_VER=6 ;;
     ""|*)
@@ -211,6 +191,8 @@ H_LANG="en-US,en;q=0.9"
 TMPDIR_D="${TMPDIR:-/tmp}"
 HTML1="$(mktemp "$TMPDIR_D/meta-locate.XXXXXX.1.html")"
 HTML2="$(mktemp "$TMPDIR_D/meta-locate.XXXXXX.2.html")"
+JSON4=""
+JSON6=""
 HOSTS_BAK=""
 HOSTS_ADDED=0
 
@@ -220,11 +202,8 @@ hosts_override_off() {
   fi
   HOSTS_ADDED=0
 }
-cleanup() { hosts_override_off; rm -f "$HTML1" "$HTML2" ${HOSTS_BAK:+"$HOSTS_BAK"}; }
+cleanup() { hosts_override_off; rm -f "$HTML1" "$HTML2" ${JSON4:+"$JSON4"} ${JSON6:+"$JSON6"} ${HOSTS_BAK:+"$HOSTS_BAK"}; }
 trap cleanup EXIT INT TERM
-
-CURL_OPTS=(-sSL --max-time "$TIMEOUT" "-$IP_VER")
-[ -n "$PROXY" ] && CURL_OPTS+=(--proxy "$PROXY")
 
 LAST_RC=0
 LAST_CODE=0
@@ -303,6 +282,14 @@ classify_ig() {          # classify_ig <file> → ST / ST_LABEL / REGION
     ST="NOREGION"; ST_LABEL="页面正常但 country_code 为空"
   fi
 }
+
+probe_family() {         # probe_family <4|6>
+  IP_VER="$1"
+  CURL_OPTS=(-sSL --max-time "$TIMEOUT" "-$IP_VER")
+  [ -n "$PROXY" ] && CURL_OPTS+=(--proxy "$PROXY")
+  # 两族共用临时文件：清空，避免上一次的内容让失败的一族报出旧 html_size
+  : > "$HTML1" 2>/dev/null
+  : > "$HTML2" 2>/dev/null
 
 # ---------- 通道 A：本地解析 ----------
 if [ -n "$IN_HTML" ]; then
@@ -528,7 +515,7 @@ if [ "$JSON" -eq 1 ]; then
   "verdict": "$(esc "$VERDICT")"
 }
 EOF
-  exit 0
+  return 0
 fi
 
 echo
@@ -551,3 +538,21 @@ loc_line() {             # loc_line <标签> <地区> <状态文案> <未执行�
 loc_line "Local DNS" "$A_REGION" "$A_LABEL" ""
 loc_line "DoH" "$B_REGION" "$B_LABEL" "$B_NOTE"
 echo
+}
+
+if [ "$DUAL" -eq 1 ]; then
+  if [ "$JSON" -eq 1 ]; then
+    JSON4=$(mktemp "$TMPDIR_D/meta-locate-json.XXXXXX.4") || exit 2
+    JSON6=$(mktemp "$TMPDIR_D/meta-locate-json.XXXXXX.6") || exit 2
+    LOCATE_RAW_SUFFIX=".v4"; probe_family 4 > "$JSON4"
+    LOCATE_RAW_SUFFIX=".v6"; probe_family 6 > "$JSON6"
+    printf '{\n  "ipv4": %s,\n  "ipv6": %s\n}\n' "$(cat "$JSON4")" "$(cat "$JSON6")"
+    exit 0
+  fi
+  LOCATE_RAW_SUFFIX=".v4"; probe_family 4
+  LOCATE_RAW_SUFFIX=".v6"; probe_family 6
+  exit 0
+fi
+
+LOCATE_RAW_SUFFIX=""
+probe_family "$IP_VER"
