@@ -234,6 +234,8 @@ hosts_override_off() {
     cat "$HOSTS_BAK" > "$HOSTS_FILE" 2>/dev/null
   fi
   HOSTS_ADDED=0
+  [ -n "$HOSTS_BAK" ] && rm -f "$HOSTS_BAK"
+  HOSTS_BAK=""
 }
 cleanup() {
   hosts_override_off
