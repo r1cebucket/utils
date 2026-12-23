@@ -2,7 +2,7 @@
 # 公共网络层：curl/wget 传输适配、公网协议族探测、DNS 解析、DoH 解析、
 # 目标请求限速、临时 hosts 覆盖。由 locate 入口脚本 source。
 #
-# 调用方须定义：IP_VER PROXY TIMEOUT DOH_URL HOSTS_FILE REQUEST_INTERVAL TMPDIR_D
+# 调用方须定义：IP_VER PROXY TIMEOUT DOH_URL HOSTS_FILE REQUEST_INTERVAL TMPDIR_D ALLOW_HOSTS_OVERRIDE
 # 调用顺序：net_init（自动探测协议族之前，本模块设置 TRANSPORT）
 #           → 业务探测（net_fetch / resolve_host / http_get / detect_family ...）
 #           → EXIT 前 net_cleanup
@@ -453,6 +453,12 @@ net_fetch() {             # net_fetch <local|direct> <host> <url> <youtube|insta
   if [ "$mode" = "direct" ]; then
     if [ -n "$PROXY" ]; then
       NET_NOTE="已指定代理，无法绕过代理自身解析，跳过直连通道"; return 0
+    fi
+    # wget 直连须临时改写 HOSTS_FILE；默认禁止该副作用，须显式 -H 才放行
+    # 必须在任何 DoH 查询 / hosts 修改之前跳过
+    if [ "$NET_CURL" -eq 0 ] && [ "${ALLOW_HOSTS_OVERRIDE:-0}" -ne 1 ]; then
+      NET_NOTE="wget 直连需临时改写 ${HOSTS_FILE}；默认禁止，显式传 -H 可启用（curl 不受影响）"
+      return 0
     fi
     # curl 原生 --doh-url 自行解析，JSON DoH 仅用于填充 NET_IPS 供 DNS 比对，允许失败
     if [ "$NET_CURL" -eq 0 ] && ! net_doh_answers "$NET_HOST"; then

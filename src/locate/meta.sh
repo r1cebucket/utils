@@ -12,6 +12,7 @@ TIMEOUT=20
 IN_HTML=""
 MODE_DIRECT="always"
 EXPLICIT_A=0
+ALLOW_HOSTS_OVERRIDE=0
 
 LOCATE_SITE="meta"
 SITE_NAME="meta"
@@ -41,7 +42,9 @@ meta-locate.sh  —  检测 Meta 侧的地区归属（Instagram SSR + Meta 法�
   通道 B「直连」    ：DoH 取真实 IP 后直连 —— 地区=本机真实归属
 
 依赖：curl 或 wget 任一（自动选择）；解析用 dig/nslookup/getent 任一。
-      wget 模式下通道 B 需可写 /etc/hosts（即 root）；-6 模式 DoH 直连 Cloudflare/Google 的 v6 端点。
+      wget 模式下通道 B 默认跳过（避免临时改写 HOSTS_FILE）；仅显式 -H 才允许临时覆盖
+      HOSTS_FILE（默认 /etc/hosts，需可写/root）并立即恢复，且会先经 DoH 解析。
+      curl 模式用 --doh-url / --resolve，不改 hosts，-H 对其无影响；-6 模式 DoH 直连 Cloudflare/Google 的 v6 端点。
 
 用法：
   ./meta-locate.sh               # 自动检测本机公网 v4/v6：两者都有时先后各测一遍；
@@ -49,6 +52,8 @@ meta-locate.sh  —  检测 Meta 侧的地区归属（Instagram SSR + Meta 法�
   ./meta-locate.sh -N            # 只测通道 A
   ./meta-locate.sh -D https://dns.google/resolve   # 指定 DoH
   ./meta-locate.sh -6            # IPv6 双通道（通道 B 走 v6 DoH 端点，末位 v4 端点兜底 NAT64）
+  ./meta-locate.sh -H            # wget 模式显式允许临时改写并恢复 HOSTS_FILE 以启用通道 B
+                                 #   （默认跳过通道 B；curl 模式不受影响）
   ./meta-locate.sh -x http://127.0.0.1:8080        # 走 HTTP 代理
   ./meta-locate.sh -j            # JSON（v4/v6 都测时为 {"ipv4":{...},"ipv6":{...}}）
   ./meta-locate.sh -r            # 保留 HTML 到 ./meta-instagram.{local,direct}.html

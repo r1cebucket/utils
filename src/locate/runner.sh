@@ -3,7 +3,7 @@
 # 由根目录 build.sh 拼接在平台探针之后、平台入口之前；本文件只定义函数，
 # 真正的执行入口是平台入口末尾的 runner_main "$@"（此时 usage / 变量 / 探针均已就位）。
 
-# ---------- 公共 CLI（原样保留 -46x:i:D:jaNrh） ----------
+# ---------- 公共 CLI（原样保留 -46x:i:D:jaNrh，新增 -H） ----------
 locate_parse_args() {
   # 变量初始化在解析之前完成，保证 set -u 下任何分支（尤其 -h / -j / -i）都不炸
   IP_VER="${IP_VER:-4}"
@@ -16,8 +16,9 @@ locate_parse_args() {
   MODE_DIRECT="${MODE_DIRECT:-always}"
   EXPLICIT_A="${EXPLICIT_A:-0}"
   DOH_URL="${DOH_URL:-}"
+  ALLOW_HOSTS_OVERRIDE=0
   OPTIND=1
-  while getopts ":46x:i:D:jaNrh" opt; do
+  while getopts ":46x:i:D:jaNrhH" opt; do
     case "$opt" in
       4) IP_VER=4; IP_VER_SET=1 ;;
       6) IP_VER=6; IP_VER_SET=1 ;;
@@ -29,6 +30,7 @@ locate_parse_args() {
       N) MODE_DIRECT="never" ;;
       r) RAW=1 ;;
       h) usage; exit 0 ;;
+      H) ALLOW_HOSTS_OVERRIDE=1 ;;
       *) echo "未知参数，-h 查看用法" >&2; exit 2 ;;
     esac
   done

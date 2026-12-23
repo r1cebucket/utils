@@ -159,6 +159,7 @@ class Case:
     def all(s):
         print("== " + os.path.basename(s.script) + (" [管道]" if s.piped else "") + " ==")
         rc, out, err = s.run("-h"); eq(rc, 0, "-h rc"); eq(bool(out.strip()), True, "-h 非空"); eq(err, "", "-h 无 stderr"); eq(len(s.recs()), 0, "-h 零网络调用")
+        eq("-H" in out and "HOSTS_FILE" in out, True, "-h 说明 -H 与 HOSTS_FILE")
         eq(s.run("-i", os.path.join(s.work, "no.html"))[0], 2, "-i 缺失 rc=2")
         p = os.path.join(s.work, "in.html"); open(p, "wb").write(IG_B if s.site == "meta" else YT_B)
         rc, out, _ = s.run("-i", p, "-j"); eq(rc, 0, "-i rc"); d = s.js(out, "-i")
@@ -198,14 +199,42 @@ class Case:
         for u, ip in ((IG, "2001:db8::21"), (LEGAL, "2001:db8::22")) if s.site == "meta" else ((YT, "2001:db8::20"),):
             eq([r["resolve"] for r in s.recs(url=u, channel="direct") if r["resolve"]], [[f"{urlparse(u).hostname}:443:[{ip}]"]], u + " IPv6 --resolve")
         eq(any("locate network temporary" in r["hosts"] for r in s.recs()), False, "curl 不改 hosts")
+        rc, out, _ = s.run("-H", "-j"); eq(rc, 0, "curl -H rc"); d = s.js(out, "curl -H")
+        if d: s.json_ok(d, "4", "curl -H")
+        eq(any("locate network temporary" in r["hosts"] for r in s.recs()), False, "curl + -H 不改 hosts")
+        eq(any(r["doh"] and not r["resolve"] for r in s.recs()), True, "curl + -H 原生 DoH 生效")
+        eq(open(os.path.join(s.state, "hosts")).read(), s.orig, "curl + -H hosts 保持原样")
         s.cfg["fail_mode"] = "ok"
-        rc, out, _ = s.run("-j", env={"YT_FORCE_WGET": "1"}); eq(rc, 0, "wget rc"); d = s.js(out, "wget")
-        if d: eq(d["local"]["region"], "SG", "wget 本地 SG"); eq(d["direct"]["region"], "SG", "wget 直连 SG")
-        eq(open(os.path.join(s.state, "hosts")).read(), s.orig, "wget 退出后 hosts 恢复")
+        # wget 默认：禁止 DoH 直连与 hosts 临时覆盖；本地通道正常
+        rc, out, _ = s.run("-j", env={"YT_FORCE_WGET": "1"}); eq(rc, 0, "wget 默认 rc"); d = s.js(out, "wget 默认")
+        if d:
+            eq(d["local"]["region"], "SG", "wget 默认 本地 SG")
+            eq(d["direct"]["ran"], False, "wget 默认 直连 ran=false")
+            eq("临时改写" in d["direct"]["note"] and "-H" in d["direct"]["note"], True, "wget 默认 中文跳过说明含 -H")
+            if s.site == "meta": eq(d["direct_meta_legal"]["ran"], False, "wget 默认 法律页直连 ran=false")
         tr = [r for r in s.recs() if r["channel"] in ("local", "direct")]
         eq(len([r for r in tr if r["tool"] == "wget"]), len(tr), "全目标走 wget"); eq(len([r for r in tr if r["tool"] == "curl"]), 0, "wget 无 curl")
+        eq(len(s.recs(channel="direct", url=s.url)), 0, "wget 默认 无 direct 主站请求")
+        eq(len(s.recs(channel="direct", url=LEGAL)), 0, "wget 默认 无 direct 法律页请求")
+        eq(any(is_doh(r["url"]) for r in s.recs()), False, "wget 默认 无 DoH 查询")
+        eq(any("locate network temporary" in r["hosts"] for r in s.recs()), False, "wget 默认 不改 hosts")
+        eq(open(os.path.join(s.state, "hosts")).read(), s.orig, "wget 默认 hosts 保持原样")
+        if s.site == "meta":
+            s.legal(1)
+            eq(len(s.recs(url=LEGAL, channel="local")), 1, "wget 默认 法律页本地一次")
+        # wget + -H：显式 opt-in 临时覆盖并恢复 hosts，直连成功
+        rc, out, _ = s.run("-H", "-j", env={"YT_FORCE_WGET": "1"}); eq(rc, 0, "wget -H rc"); d = s.js(out, "wget -H")
+        if d:
+            eq(d["local"]["region"], "SG", "wget -H 本地 SG"); eq(d["direct"]["region"], "SG", "wget -H 直连 SG")
+            if s.site == "meta":
+                eq(d["direct_meta_legal"]["region"], "US", "wget -H 法律页直连 US")
+                eq(d["direct_meta_legal"]["location"], LOC, "wget -H 法律页直连原始 Location")
+        eq(open(os.path.join(s.state, "hosts")).read(), s.orig, "wget -H 退出后 hosts 恢复")
+        tr = [r for r in s.recs() if r["channel"] in ("local", "direct")]
+        eq(len([r for r in tr if r["tool"] == "wget"]), len(tr), "wget -H 全目标走 wget"); eq(len([r for r in tr if r["tool"] == "curl"]), 0, "wget -H 无 curl")
+        eq(any(is_doh(r["url"]) for r in s.recs()), True, "wget -H 有 DoH 查询")
         for u, ip in ((IG, "203.0.113.21"), (LEGAL, "203.0.113.22")) if s.site == "meta" else ((YT, "203.0.113.20"),):
-            eq([r["hosts"] for r in s.recs(url=u, channel="direct")], [s.orig + f"\n# locate network temporary\n{ip} {urlparse(u).hostname}\n"], "wget hosts " + u)
+            eq([r["hosts"] for r in s.recs(url=u, channel="direct")], [s.orig + f"\n# locate network temporary\n{ip} {urlparse(u).hostname}\n"], "wget -H hosts " + u)
         if s.site == "meta": s.legal(2, 1)
         s.cfg["fail_mode"] = "fail_000"
         rc, out, _ = s.run("-j"); eq(rc, 0, "000 rc"); d = s.js(out, "000")

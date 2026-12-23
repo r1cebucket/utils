@@ -53,8 +53,8 @@ curl -fsSL <脚本地址> | bash -s -- -j
 1. **curl 原生 DoH**：优先使用 `curl --doh-url <DoH 端点>`，按端点列表依次尝试（`-D` 指定的端点排在最前；仅未指定 `-D` 时才自动重试备选端点）。注意 `--doh-url` 的 DoH 查询与后续 HTTP 请求是两条独立连接，DoH JSON 为空也不会禁用这条路径；只有 `--doh-url` 本身失败才进入回退。结果中的 `doh` 字段记录实际使用的端点。
 2. **手动 DoH + `--resolve` 回退**：通过 DoH 的 JSON API（IPv4：`https://1.1.1.1/dns-query`、`https://dns.google/resolve`；IPv6：`https://[2606:4700:4700::1111]/dns-query`、`https://[2001:4860:4860::8888]/dns-query`，另保留 v4 端点供 NAT64 兜底）手工取答，按当前 IP_VER 选出首个同协议族 IP，再用 `curl --resolve host:443:<ip>`（IPv6 字面量加方括号）固定解析结果发起请求；此时 `doh` 显示为 `manual-doh → <ip>`。该路径绝不退回本地 DNS。
 
-wget 没有 `--doh-url`，其直连通道始终使用手工 DoH 结果并临时改写 `HOSTS_FILE` 固定解析，见下节。
+wget 没有 `--doh-url`，其直连通道需使用手工 DoH 结果并临时改写 `HOSTS_FILE` 固定解析；该副作用默认禁止，须显式 `-H` 才启用，见下节。
 
 ## wget 与 hosts 副作用
 
-wget 模式下，DoH 直连通道会临时改写 `HOSTS_FILE`（默认 `/etc/hosts`）以固定解析结果，需要 root 或可写权限；每次请求后立即从备份恢复并删除备份，退出时也会兜底恢复。若不可写则跳过该通道。curl 模式使用 `--resolve`，不改动 hosts 文件。
+wget 模式下，DoH 直连通道默认**跳过**，在任何 DoH 查询或 hosts 修改之前即停止，避免改动 `HOSTS_FILE`（默认 `/etc/hosts`）；本地解析通道不受影响。只有显式传入 `-H`（大写、不带参数值）才 opt-in 临时覆盖流程：先经 DoH 取得官方 IP，临时改写 `HOSTS_FILE` 固定解析，每次请求后立即从备份恢复并删除备份，退出时也会兜底恢复；若不可写则跳过该通道。curl 模式使用 `--doh-url` / `--resolve`，完全不改动 hosts，`-H` 对其无任何影响。

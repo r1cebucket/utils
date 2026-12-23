@@ -108,7 +108,7 @@ loc_line() {
 # 公共网络层：curl/wget 传输适配、公网协议族探测、DNS 解析、DoH 解析、
 # 目标请求限速、临时 hosts 覆盖。由 locate 入口脚本 source。
 #
-# 调用方须定义：IP_VER PROXY TIMEOUT DOH_URL HOSTS_FILE REQUEST_INTERVAL TMPDIR_D
+# 调用方须定义：IP_VER PROXY TIMEOUT DOH_URL HOSTS_FILE REQUEST_INTERVAL TMPDIR_D ALLOW_HOSTS_OVERRIDE
 # 调用顺序：net_init（自动探测协议族之前，本模块设置 TRANSPORT）
 #           → 业务探测（net_fetch / resolve_host / http_get / detect_family ...）
 #           → EXIT 前 net_cleanup
@@ -560,6 +560,12 @@ net_fetch() {             # net_fetch <local|direct> <host> <url> <youtube|insta
     if [ -n "$PROXY" ]; then
       NET_NOTE="已指定代理，无法绕过代理自身解析，跳过直连通道"; return 0
     fi
+    # wget 直连须临时改写 HOSTS_FILE；默认禁止该副作用，须显式 -H 才放行
+    # 必须在任何 DoH 查询 / hosts 修改之前跳过
+    if [ "$NET_CURL" -eq 0 ] && [ "${ALLOW_HOSTS_OVERRIDE:-0}" -ne 1 ]; then
+      NET_NOTE="wget 直连需临时改写 ${HOSTS_FILE}；默认禁止，显式传 -H 可启用（curl 不受影响）"
+      return 0
+    fi
     # curl 原生 --doh-url 自行解析，JSON DoH 仅用于填充 NET_IPS 供 DNS 比对，允许失败
     if [ "$NET_CURL" -eq 0 ] && ! net_doh_answers "$NET_HOST"; then
       NET_NOTE="DoH 解析失败，无法直连"; return 0
@@ -971,7 +977,7 @@ classify_youtube() { classify_html "$@"; }
 # 由根目录 build.sh 拼接在平台探针之后、平台入口之前；本文件只定义函数，
 # 真正的执行入口是平台入口末尾的 runner_main "$@"（此时 usage / 变量 / 探针均已就位）。
 
-# ---------- 公共 CLI（原样保留 -46x:i:D:jaNrh） ----------
+# ---------- 公共 CLI（原样保留 -46x:i:D:jaNrh，新增 -H） ----------
 locate_parse_args() {
   # 变量初始化在解析之前完成，保证 set -u 下任何分支（尤其 -h / -j / -i）都不炸
   IP_VER="${IP_VER:-4}"
@@ -984,8 +990,9 @@ locate_parse_args() {
   MODE_DIRECT="${MODE_DIRECT:-always}"
   EXPLICIT_A="${EXPLICIT_A:-0}"
   DOH_URL="${DOH_URL:-}"
+  ALLOW_HOSTS_OVERRIDE=0
   OPTIND=1
-  while getopts ":46x:i:D:jaNrh" opt; do
+  while getopts ":46x:i:D:jaNrhH" opt; do
     case "$opt" in
       4) IP_VER=4; IP_VER_SET=1 ;;
       6) IP_VER=6; IP_VER_SET=1 ;;
@@ -997,6 +1004,7 @@ locate_parse_args() {
       N) MODE_DIRECT="never" ;;
       r) RAW=1 ;;
       h) usage; exit 0 ;;
+      H) ALLOW_HOSTS_OVERRIDE=1 ;;
       *) echo "未知参数，-h 查看用法" >&2; exit 2 ;;
     esac
   done
@@ -1149,6 +1157,7 @@ TIMEOUT=15
 IN_HTML=""
 MODE_DIRECT="always"
 EXPLICIT_A=0
+ALLOW_HOSTS_OVERRIDE=0
 
 LOCATE_SITE="google"
 SITE_NAME="youtube"
@@ -1173,7 +1182,9 @@ google-locate.sh  —  YouTube 地区归属检测：本地 DNS 通道 + 直连�
   通道 B「直连」    ：DoH 取 Google 官方解析后直连 —— 地区=本机真实归属
 
 依赖：curl 或 wget 任一（自动选择，优先 curl）；解析用 dig/nslookup/getent 任一。
-      wget 模式下通道 B 需要可写 /etc/hosts（即 root）才能固定解析结果；-6 模式 DoH 直连 Cloudflare/Google 的 v6 端点。
+      wget 模式下通道 B 默认跳过（避免临时改写 HOSTS_FILE）；仅显式 -H 才允许临时覆盖
+      HOSTS_FILE（默认 /etc/hosts，需可写/root）并立即恢复，且会先经 DoH 解析。
+      curl 模式用 --doh-url / --resolve，不改 hosts，-H 对其无影响；-6 模式 DoH 直连 Cloudflare/Google 的 v6 端点。
 
 用法：
   ./google-locate.sh             # 自动检测本机公网 v4/v6：两者都有时先后各测一遍；
@@ -1181,6 +1192,8 @@ google-locate.sh  —  YouTube 地区归属检测：本地 DNS 通道 + 直连�
   ./google-locate.sh -N          # 只测通道 A（省一次请求）
   ./google-locate.sh -D https://dns.google/resolve    # 指定 DoH 服务器
   ./google-locate.sh -6          # IPv6 双通道（通道 B 走 v6 DoH 端点，末位 v4 端点兜底 NAT64）
+  ./google-locate.sh -H          # wget 模式显式允许临时改写并恢复 HOSTS_FILE 以启用通道 B
+                                 #   （默认跳过通道 B；curl 模式不受影响）
   ./google-locate.sh -x http://127.0.0.1:8080         # 走 HTTP 代理（不做通道 B）
   ./google-locate.sh -j          # 输出 JSON（v4/v6 都测时为 {"ipv4":{...},"ipv6":{...}}）
   ./google-locate.sh -r          # 保留原始 HTML 到 ./yt-premium.{local,direct}.html
