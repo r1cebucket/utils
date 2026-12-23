@@ -220,6 +220,9 @@ UA="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Ge
 # 其余 cookie 只为稳定会话；地区判定只认边缘节点按 IP 写入的 contentRegion，与 PREF 的 tz 无关
 COOKIE="YSC=BiCUU3-5Gdk; CONSENT=YES+cb.20220301-11-p0.en+FX+700; GPS=1; VISITOR_INFO1_LIVE=4VwPMkB7W5A; PREF=tz=Asia.Shanghai; _gcl_au=1.1.1809531354.1646633279"
 YT_URL="https://www.youtube.com/premium"
+# 目标站点请求节流：相邻两次目标请求之间至少间隔 REQUEST_INTERVAL 秒（DoH / trace 不计）
+REQUEST_INTERVAL="${REQUEST_INTERVAL:-0.5}"
+LAST_TARGET_END=0
 
 TMPDIR_D="${TMPDIR:-/tmp}"
 HTML1="$(mktemp "$TMPDIR_D/yt-unlock.XXXXXX.1.html")"
@@ -248,13 +251,27 @@ LAST_RC=0
 LAST_CODE=0
 MIN_SIZE=1000            # 响应太短视为失败（离线分析模式置 0）
 
+# 目标站点请求节流：只在上一次目标请求结束后不足 REQUEST_INTERVAL 秒时补 sleep（首次不等待）
+throttle_target_request() {
+  local now wait
+  now=$(date +%s.%N)
+  if [ "$LAST_TARGET_END" != 0 ]; then
+    wait=$(awk -v i="$REQUEST_INTERVAL" -v e="$LAST_TARGET_END" -v n="$now" \
+      'BEGIN { d = i - (n - e); if (d > 0) printf "%.3f", d; else printf "0" }')
+    [ "$wait" != "0" ] && sleep "$wait"
+  fi
+  LAST_TARGET_END=$(date +%s.%N)
+}
+
 fetch_html() {           # fetch_html <输出文件> [curl 专用额外参数...]
   local out="$1"; shift
+  throttle_target_request
   LAST_CODE=0
   if [ "$HAVE_CURL" -eq 1 ]; then
     LAST_CODE=$(curl "${CURL_OPTS[@]}" "$@" -o "$out" -w '%{http_code}' \
       -A "$UA" -H "Accept-Language: en" -b "$COOKIE" "$YT_URL" 2>/dev/null)
     LAST_RC=$?
+    LAST_TARGET_END=$(date +%s.%N)
     return
   fi
   # ---- wget 分支（GNU / busybox 参数集不同） ----
@@ -272,6 +289,7 @@ fetch_html() {           # fetch_html <输出文件> [curl 专用额外参数...
     LAST_CODE=$(printf '%s\n' "$err" | grep -o 'HTTP/[0-9.]* [0-9]\{3\}' | tail -1 | awk '{print $2}')
     [ -z "$LAST_CODE" ] && LAST_CODE=0
   fi
+  LAST_TARGET_END=$(date +%s.%N)
 }
 
 http_get() {             # http_get <url> ["Header: value"...] → 正文

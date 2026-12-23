@@ -1,15 +1,17 @@
 #!/usr/bin/env bash
 # =============================================================================
-# meta-locate.sh  —  检测 Meta 侧的地区归属（Instagram 主信号 + 双通道对照）
+# meta-locate.sh  —  检测 Meta 侧的地区归属（Instagram SSR + Meta 法律页地理重定向，双通道对照）
 #
 # 信号来源（实测出来的，不是猜的）：
-#   Instagram 网页是 Meta 的 Polaris/Polymer SSR 框架渲染的，首屏 JSON 里带一个
-#   PolarisSiteData 组件，字段就是边缘节点按客户端 IP 判定出的国家：
-#
-#     ["PolarisSiteData",[],{"country_code":"SG","device_id":"...",...},7365]
-#
-#   Facebook 用的是同一套框架，但该字段恒为 null；Threads / WhatsApp 干脆
-#   没有这个字段。所以本脚本只请求 Instagram，不做 FB/Threads 探测。
+#   1) https://www.instagram.com/ —— SSR 首屏 JSON 里的 PolarisSiteData.country_code：
+#      ["PolarisSiteData",[],{"country_code":"SG","device_id":"...",...},7365]
+#      Facebook 用的是同一套框架，但该字段恒为 null；Threads / WhatsApp 干脆
+#      没有这个字段。所以不作 FB/Threads 探测。
+#   2) https://www.meta.com/legal/ —— Meta 官网法律页的地理重定向，必须带浏览器
+#      Sec-Fetch-* 头（sec-fetch-dest: document / sec-fetch-mode: navigate /
+#      sec-fetch-site: none），否则返回 HTTP 400 且无 Location；带上后返回 302，
+#      Location: https://www.meta.com/<cc>/legal/，<cc> 即出口 IP 所在国家（小写 2 位字母）。
+#      本地化路径（如 /en-gb/legal/）同理，地区码恒为域名之后的第一段路径。
 #
 # 双通道（同 google-locate.sh 的思路）：
 #   通道 A「本地解析」：系统 DNS 请求 —— DNS 解锁生效时走中继，地区=解锁商出口国
@@ -28,7 +30,8 @@
 #   ./meta-locate.sh -j            # JSON（v4/v6 都测时为 {"ipv4":{...},"ipv6":{...}}）
 #   ./meta-locate.sh -r            # 保留 HTML 到 ./meta-instagram.{local,direct}.html
 #                                  #   v4/v6 都测时文件名加 .v4/.v6：./meta-instagram.local.v4.html
-#   ./meta-locate.sh -i page.html  # 离线分析已保存的 Instagram 首页
+#   ./meta-locate.sh -i page.html  # 离线分析已保存的 Instagram 首页；此时只分析该文件，
+#                                  #   不发起 Meta 法律页探测（加 -a 可强制两路在线探测）
 # =============================================================================
 
 set -uo pipefail
@@ -48,21 +51,27 @@ HOSTS_FILE="${HOSTS_FILE:-/etc/hosts}"
 LOCATE_FAMILY_OVERRIDE="${LOCATE_FAMILY_OVERRIDE:-}"
 
 IG_URL="https://www.instagram.com/"
+META_LEGAL_URL="https://www.meta.com/legal/"
+# 目标站点请求节流：相邻两次目标请求之间至少间隔 REQUEST_INTERVAL 秒（DoH / trace 不计）
+REQUEST_INTERVAL="${REQUEST_INTERVAL:-0.5}"
+LAST_TARGET_END=0
 
 # 用法文本（-h）。与文件头部注释保持同步：改一处必须同步另一处
 usage() {
   cat <<'USAGE'
 =============================================================================
-meta-locate.sh  —  检测 Meta 侧的地区归属（Instagram 主信号 + 双通道对照）
+meta-locate.sh  —  检测 Meta 侧的地区归属（Instagram SSR + Meta 法律页地理重定向，双通道对照）
 
 信号来源（实测出来的，不是猜的）：
-  Instagram 网页是 Meta 的 Polaris/Polymer SSR 框架渲染的，首屏 JSON 里带一个
-  PolarisSiteData 组件，字段就是边缘节点按客户端 IP 判定出的国家：
-
-    ["PolarisSiteData",[],{"country_code":"SG","device_id":"...",...},7365]
-
-  Facebook 用的是同一套框架，但该字段恒为 null；Threads / WhatsApp 干脆
-  没有这个字段。所以本脚本只请求 Instagram，不做 FB/Threads 探测。
+  1) https://www.instagram.com/ —— SSR 首屏 JSON 里的 PolarisSiteData.country_code：
+     ["PolarisSiteData",[],{"country_code":"SG","device_id":"...",...},7365]
+     Facebook 用的是同一套框架，但该字段恒为 null；Threads / WhatsApp 干脆
+     没有这个字段。所以不作 FB/Threads 探测。
+  2) https://www.meta.com/legal/ —— Meta 官网法律页的地理重定向，必须带浏览器
+     Sec-Fetch-* 头（sec-fetch-dest: document / sec-fetch-mode: navigate /
+     sec-fetch-site: none），否则返回 HTTP 400 且无 Location；带上后返回 302，
+     Location: https://www.meta.com/<cc>/legal/，<cc> 即出口 IP 所在国家（小写 2 位字母）。
+     本地化路径（如 /en-gb/legal/）同理，地区码恒为域名之后的第一段路径。
 
 双通道（同 google-locate.sh 的思路）：
   通道 A「本地解析」：系统 DNS 请求 —— DNS 解锁生效时走中继，地区=解锁商出口国
@@ -81,7 +90,8 @@ meta-locate.sh  —  检测 Meta 侧的地区归属（Instagram 主信号 + 双�
   ./meta-locate.sh -j            # JSON（v4/v6 都测时为 {"ipv4":{...},"ipv6":{...}}）
   ./meta-locate.sh -r            # 保留 HTML 到 ./meta-instagram.{local,direct}.html
                                  #   v4/v6 都测时文件名加 .v4/.v6：./meta-instagram.local.v4.html
-  ./meta-locate.sh -i page.html  # 离线分析已保存的 Instagram 首页
+  ./meta-locate.sh -i page.html  # 离线分析已保存的 Instagram 首页；此时只分析该文件，
+                                 #   不发起 Meta 法律页探测（加 -a 可强制两路在线探测）
 =============================================================================
 USAGE
 }
@@ -228,6 +238,8 @@ H_LANG="en-US,en;q=0.9"
 TMPDIR_D="${TMPDIR:-/tmp}"
 HTML1="$(mktemp "$TMPDIR_D/meta-locate.XXXXXX.1.html")"
 HTML2="$(mktemp "$TMPDIR_D/meta-locate.XXXXXX.2.html")"
+HDR1="$(mktemp "$TMPDIR_D/meta-locate.XXXXXX.1.hdr")"
+HDR2="$(mktemp "$TMPDIR_D/meta-locate.XXXXXX.2.hdr")"
 JSON4=""
 JSON6=""
 HOSTS_BAK=""
@@ -241,15 +253,28 @@ hosts_override_off() {
   [ -n "$HOSTS_BAK" ] && rm -f "$HOSTS_BAK"
   HOSTS_BAK=""
 }
-cleanup() { hosts_override_off; rm -f "$HTML1" "$HTML2" ${JSON4:+"$JSON4"} ${JSON6:+"$JSON6"} ${HOSTS_BAK:+"$HOSTS_BAK"}; }
+cleanup() { hosts_override_off; rm -f "$HTML1" "$HTML2" "$HDR1" "$HDR2" ${JSON4:+"$JSON4"} ${JSON6:+"$JSON6"} ${HOSTS_BAK:+"$HOSTS_BAK"}; }
 trap cleanup EXIT INT TERM
 
 LAST_RC=0
 LAST_CODE=0
 MIN_SIZE=2000
 
+# 目标站点请求节流：只在上一次目标请求结束后不足 REQUEST_INTERVAL 秒时补 sleep（首次不等待）
+throttle_target_request() {
+  local now wait
+  now=$(date +%s.%N)
+  if [ "$LAST_TARGET_END" != 0 ]; then
+    wait=$(awk -v i="$REQUEST_INTERVAL" -v e="$LAST_TARGET_END" -v n="$now" \
+      'BEGIN { d = i - (n - e); if (d > 0) printf "%.3f", d; else printf "0" }')
+    [ "$wait" != "0" ] && sleep "$wait"
+  fi
+  LAST_TARGET_END=$(date +%s.%N)
+}
+
 fetch_html() {           # fetch_html <url> <输出文件> [curl 额外参数...]
   local url="$1" out="$2"; shift 2
+  throttle_target_request
   LAST_CODE=0
   if [ "$HAVE_CURL" -eq 1 ]; then
     LAST_CODE=$(curl "${CURL_OPTS[@]}" "$@" -o "$out" -w '%{http_code}' \
@@ -257,6 +282,7 @@ fetch_html() {           # fetch_html <url> <输出文件> [curl 额外参数...
       -H 'sec-fetch-dest: document' -H 'sec-fetch-mode: navigate' \
       -H 'sec-fetch-site: none' -H 'upgrade-insecure-requests: 1' "$url" 2>/dev/null)
     LAST_RC=$?
+    LAST_TARGET_END=$(date +%s.%N)
     return
   fi
   local w=( -O "$out" -T "$TIMEOUT" -U "$UA" --header="Accept: $H_ACCEPT"
@@ -271,6 +297,45 @@ fetch_html() {           # fetch_html <url> <输出文件> [curl 额外参数...
     LAST_CODE=$(printf '%s\n' "$err" | grep -o 'HTTP/[0-9.]* [0-9]\{3\}' | tail -1 | awk '{print $2}')
     [ -z "$LAST_CODE" ] && LAST_CODE=0
   fi
+  LAST_TARGET_END=$(date +%s.%N)
+}
+
+# 取 HTTP 响应头（不跟随重定向），供法律页 302 探测用
+# fetch_redirect_headers <url> <输出文件> [curl 额外参数...]
+fetch_redirect_headers() {
+  local url="$1" out="$2"; shift 2
+  throttle_target_request
+  LAST_CODE=0
+  if [ "$HAVE_CURL" -eq 1 ]; then
+    : > "$out" 2>/dev/null
+    # CURL_OPTS 带 -sSL，这里用 --max-redirs 0 覆盖 -L，只取首个 302 的 Location
+    LAST_CODE=$(curl "${CURL_OPTS[@]}" "$@" --max-redirs 0 -D "$out" -o /dev/null -w '%{http_code}' \
+      -A "$UA" -H "Accept: $H_ACCEPT" -H "Accept-Language: $H_LANG" \
+      -H 'sec-fetch-dest: document' -H 'sec-fetch-mode: navigate' \
+      -H 'sec-fetch-site: none' -H 'upgrade-insecure-requests: 1' "$url" 2>/dev/null)
+    LAST_RC=$?
+    # 代理/网络层失败时 curl 可能打印 000（非法 JSON 数字），统一成 0
+    [ "$LAST_CODE" = "000" ] && LAST_CODE=0
+    LAST_TARGET_END=$(date +%s.%N)
+    return
+  fi
+  local w=( --max-redirect=0 -O "$out" -T "$TIMEOUT" -U "$UA"
+            --header="Accept: $H_ACCEPT" --header="Accept-Language: $H_LANG"
+            --header="sec-fetch-dest: document" --header="sec-fetch-mode: navigate"
+            --header="sec-fetch-site: none" )
+  [ "$WGET_BUSYBOX" -eq 0 ] && w+=( "-$IP_VER" )
+  [ -n "$PROXY" ] && [ "$WGET_BUSYBOX" -eq 1 ] && w+=( -Y on )
+  local err
+  if [ "$WGET_BUSYBOX" -eq 1 ]; then
+    err=$(wget -q -S "${w[@]}" "$url" 2>&1); LAST_RC=$?
+  else
+    err=$(wget --no-verbose -S "${w[@]}" "$url" 2>&1); LAST_RC=$?
+  fi
+  # -S 把响应头打印到 stderr；GNU wget 与 busybox wget 都从此处提取 Location/HTTP 码
+  printf '%s\n' "$err" | grep -iE '^(  )?(HTTP/|Location:)' > "$out" 2>/dev/null
+  LAST_CODE=$(printf '%s\n' "$err" | grep -o 'HTTP/[0-9.]* [0-9]\{3\}' | tail -1 | awk '{print $2}')
+  [ -z "$LAST_CODE" ] && LAST_CODE=0
+  LAST_TARGET_END=$(date +%s.%N)
 }
 
 http_get() {             # http_get <url> ["Header: value"...] → 正文
@@ -322,6 +387,43 @@ classify_ig() {          # classify_ig <file> → ST / ST_LABEL / REGION
   fi
 }
 
+# ---------- 从 Meta 法律页响应头提取地区 ----------
+# 地区码恒为域名之后的第一段路径：/sg/legal/、/sg/en-gb/legal/ → SG
+legal_region() {         # legal_region <headers文件> → 打印 XX / 空
+  local loc
+  loc=$(grep -i '^Location:' "$1" 2>/dev/null | tail -1 | sed 's/\r$//; s/^[Ll]ocation:[[:space:]]*//; s/[[:space:]]*$//')
+  LEGAL_LOCATION="$loc"
+  [ -n "$loc" ] || return 0
+  # 只接受 https://www.meta.com/<2 位字母>/... 形式的 Location
+  printf '%s' "$loc" | grep -Eiq '^https://www\.meta\.com/[A-Za-z]{2}(/|$)' || return 0
+  printf '%s' "$loc" | sed -E 's#^https://www\.meta\.com/([A-Za-z]{2})(/|$).*#\1#' | tr '[:lower:]' '[:upper:]'
+}
+
+classify_legal() {       # classify_legal <headers文件> → ST / ST_LABEL / REGION / LEGAL_LOCATION
+  local f="$1"
+  ST=""; ST_LABEL=""; REGION=""; LEGAL_LOCATION=""
+  if [ "$LAST_RC" -ne 0 ] && [ "$LAST_CODE" -eq 0 ]; then
+    ST="FAILED"; ST_LABEL="连接失败"; return
+  fi
+  case "$LAST_CODE" in
+    429) ST="RATELIMIT"; ST_LABEL="被限流 (429)" ;;
+    403) ST="BLOCKED";   ST_LABEL="被拒绝 (403)" ;;
+    200|0) : ;;
+    *)   [ "$LAST_CODE" -ge 400 ] 2>/dev/null && { ST="BLOCKED"; ST_LABEL="HTTP $LAST_CODE"; } ;;
+  esac
+  [ -n "$ST" ] && return
+
+  # legal_region 在子 shell 里同时设置 LEGAL_LOCATION，用临时文件把它带回来
+  REGION=$(legal_region "$f")
+  [ -n "$LEGAL_LOCATION" ] || LEGAL_LOCATION=$(grep -i '^Location:' "$f" 2>/dev/null \
+    | tail -1 | sed 's/\r$//; s/^[Ll]ocation:[[:space:]]*//; s/[[:space:]]*$//')
+  if [ -n "$REGION" ]; then
+    ST="OK"; ST_LABEL="有地区信号"
+  else
+    ST="NOREGION"; ST_LABEL="302 无有效 Location 地区码"
+  fi
+}
+
 probe_family() {         # probe_family <4|6>
   IP_VER="$1"
   CURL_OPTS=(-sSL --max-time "$TIMEOUT" "-$IP_VER")
@@ -329,6 +431,13 @@ probe_family() {         # probe_family <4|6>
   # 两族共用临时文件：清空，避免上一次的内容让失败的一族报出旧 html_size
   : > "$HTML1" 2>/dev/null
   : > "$HTML2" 2>/dev/null
+  : > "$HDR1" 2>/dev/null
+  : > "$HDR2" 2>/dev/null
+  AL_ST=""; AL_LABEL=""; AL_REGION=""; AL_CODE=0; AL_LOCATION=""; AL_NOTE=""
+  BL_ST=""; BL_LABEL=""; BL_REGION=""; BL_CODE=0; BL_LOCATION=""; BL_NOTE=""
+  # 离线 -i 模式只分析给定文件，不主动发 Meta 法律页请求；-a 可强制在线探测
+  LEGAL_OFFLINE=0
+  [ -n "$IN_HTML" ] && [ "$EXPLICIT_A" -eq 0 ] && LEGAL_OFFLINE=1
 
 # ---------- 通道 A：本地解析 ----------
 if [ -n "$IN_HTML" ]; then
@@ -343,6 +452,16 @@ A_ST="$ST"; A_LABEL="$ST_LABEL"; A_REGION="$REGION"
 HTTP_CODE=$LAST_CODE
 HTML_SIZE=$(wc -c < "$HTML1" 2>/dev/null | tr -d ' '); HTML_SIZE=${HTML_SIZE:-0}
 [ "$RAW" -eq 1 ] && cp "$HTML1" "./meta-instagram.local${LOCATE_RAW_SUFFIX:-}.html" 2>/dev/null
+
+# ---------- 通道 A：Meta 法律页地理重定向 ----------
+if [ "$LEGAL_OFFLINE" -eq 1 ]; then
+  AL_NOTE="离线分析模式，跳过 Meta 法律页探测（加 -a 可强制）"
+else
+  fetch_redirect_headers "$META_LEGAL_URL" "$HDR1"
+  classify_legal "$HDR1"
+  AL_ST="$ST"; AL_LABEL="$ST_LABEL"; AL_REGION="$REGION"; AL_LOCATION="$LEGAL_LOCATION"
+  AL_CODE=$LAST_CODE
+fi
 
 # ---------- 本地解析是否被改写 ----------
 resolve_host() {
@@ -419,7 +538,7 @@ hosts_override_on() {    # hosts_override_on <ip> —— 临时把域名钉到�
   [ -w "$HOSTS_FILE" ] || return 1
   HOSTS_BAK=$(mktemp "$TMPDIR_D/meta-hosts.XXXXXX") || return 1
   cp "$HOSTS_FILE" "$HOSTS_BAK" 2>/dev/null || return 1
-  printf '\n# meta-locate.sh temporary\n%s www.instagram.com\n' "$ip" >> "$HOSTS_FILE" 2>/dev/null || return 1
+  printf '\n# meta-locate.sh temporary\n%s www.instagram.com www.meta.com\n' "$ip" >> "$HOSTS_FILE" 2>/dev/null || return 1
   HOSTS_ADDED=1
   return 0
 }
@@ -438,6 +557,8 @@ else
     printf '%s\n' "$DOH_SET" | grep -qxF "$LOCAL_DNS_IP" || DNS_REWRITTEN=1
   fi
 
+  # B1/B2 的 DoH 固定解析参数（Instagram 与 Meta 法律页共用同一份解析集）
+  DOH_LEGAL_IP=""
   if [ "$HAVE_CURL" -eq 1 ]; then
     # B1. curl 自带 DoH：整条重定向链都走 DoH
     # 默认值与重试值都从 doh_endpoints 取前两条（mapfile 逐行读，方括号不当 glob）
@@ -451,6 +572,7 @@ else
     fi
     if [ "$LAST_RC" -eq 0 ]; then
       DOH_USED="$DOH_TRY"
+      DOH_LEGAL_OPT=(--doh-url "$DOH_TRY")
     elif [ -n "$REAL_IP" ]; then
       # B2. 退回手工 DoH 解析 + --resolve 固定解析
       # v6 字面量 curl 要求方括号包裹：--resolve "host:443:[ip]"；v4 保持原样
@@ -460,12 +582,24 @@ else
         *)   RESOLVE_ARG="www.instagram.com:443:${REAL_IP}" ;;
       esac
       fetch_html "$IG_URL" "$HTML2" --resolve "$RESOLVE_ARG"
+      # 法律页的 www.meta.com 单独取官方解析集，避免把 IG 的 IP 钉到 meta.com
+      DOH_LEGAL_IP=$(doh_answers www.meta.com "$([ "$IP_VER" -eq 6 ] && echo AAAA || echo A)" | head -1)
+      case "$DOH_LEGAL_IP" in
+        *:*) DOH_LEGAL_OPT=(--resolve "www.meta.com:443:[${DOH_LEGAL_IP}]") ;;
+        *)   [ -n "$DOH_LEGAL_IP" ] && DOH_LEGAL_OPT=(--resolve "www.meta.com:443:${DOH_LEGAL_IP}") ;;
+      esac
     fi
   else
     # B1'. wget 没有 --resolve / --doh-url，只能临时改 hosts 固定解析
     if [ -n "$REAL_IP" ] && hosts_override_on "$REAL_IP"; then
       DOH_USED="wget + $HOSTS_FILE 临时覆盖 → $REAL_IP"
       fetch_html "$IG_URL" "$HTML2"
+      DOH_LEGAL_IP=$(doh_answers www.meta.com "$([ "$IP_VER" -eq 6 ] && echo AAAA || echo A)" | head -1)
+      [ -n "$DOH_LEGAL_IP" ] && printf '%s www.meta.com\n' "$DOH_LEGAL_IP" >> "$HOSTS_FILE" 2>/dev/null
+      fetch_redirect_headers "$META_LEGAL_URL" "$HDR2"
+      classify_legal "$HDR2"
+      BL_ST="$ST"; BL_LABEL="$ST_LABEL"; BL_REGION="$REGION"; BL_LOCATION="$LEGAL_LOCATION"
+      BL_CODE=$LAST_CODE
       hosts_override_off
     elif [ -z "$REAL_IP" ]; then
       B_NOTE="DoH 解析失败，无法直连"
@@ -475,6 +609,13 @@ else
   fi
 
   if [ -n "$DOH_USED" ]; then
+    # 通道 B 的 Meta 法律页探测：curl 走与 IG 相同的 DoH/--resolve 参数
+    if [ "$HAVE_CURL" -eq 1 ]; then
+      fetch_redirect_headers "$META_LEGAL_URL" "$HDR2" "${DOH_LEGAL_OPT[@]}"
+      classify_legal "$HDR2"
+      BL_ST="$ST"; BL_LABEL="$ST_LABEL"; BL_REGION="$REGION"; BL_LOCATION="$LEGAL_LOCATION"
+      BL_CODE=$LAST_CODE
+    fi
     classify_ig "$HTML2"
     B_ST="$ST"; B_LABEL="$ST_LABEL"; B_REGION="$REGION"
     [ "$RAW" -eq 1 ] && cp "$HTML2" "./meta-instagram.direct${LOCATE_RAW_SUFFIX:-}.html" 2>/dev/null
@@ -494,6 +635,9 @@ else
     fi
   fi
 fi
+
+# 通道 B 被跳过时，它下面的 Meta 法律页探测同样未执行，沿用同一原因
+[ -n "$B_NOTE" ] && BL_NOTE="$B_NOTE"
 
 # ---------- 结论 ----------
 VERDICT=""
@@ -517,11 +661,16 @@ if [ -n "$B_ST" ]; then
 fi
 
 # curl 连接失败时会给出 "000"（带前导零 → 非法 JSON 数字），统一成十进制整数
-HTTP_CODE_JSON=0
-case "$HTTP_CODE" in
-  ''|*[!0-9]*) ;;
-  *) HTTP_CODE_JSON=$((10#$HTTP_CODE)) ;;
-esac
+json_code() {            # json_code <http_code> → 十进制整数（非法/空 → 0）
+  local c="$1"
+  case "$c" in
+    ''|*[!0-9]*) printf '0' ;;
+    *) printf '%d' "$((10#$c))" ;;
+  esac
+}
+HTTP_CODE_JSON=$(json_code "$HTTP_CODE")
+AL_CODE_JSON=$(json_code "$AL_CODE")
+BL_CODE_JSON=$(json_code "$BL_CODE")
 
 # ---------- 输出 ----------
 if [ "$JSON" -eq 1 ]; then
@@ -530,6 +679,7 @@ if [ "$JSON" -eq 1 ]; then
 {
   "transport": "$(esc "$TRANSPORT")",
   "local": {
+    "url": "$(esc "$IG_URL")",
     "status": "$(esc "$A_ST")",
     "status_label": "$(esc "$A_LABEL")",
     "region": "$(esc "$A_REGION")",
@@ -538,6 +688,16 @@ if [ "$JSON" -eq 1 ]; then
     "dns_detail": "$(esc "$DNS_DETAIL")",
     "dns_rewritten": $([ "$DNS_REWRITTEN" -eq 1 ] && echo true || echo false),
     "http_code": $HTTP_CODE_JSON
+  },
+  "local_meta_legal": {
+    "url": "$(esc "$META_LEGAL_URL")",
+    "ran": $([ -z "$AL_NOTE" ] && echo true || echo false),
+    "status": "$(esc "$AL_ST")",
+    "status_label": "$(esc "$AL_LABEL")",
+    "region": "$(esc "$AL_REGION")",
+    "http_code": $AL_CODE_JSON,
+    "location": "$(esc "$AL_LOCATION")",
+    "note": "$(esc "$AL_NOTE")"
   },
   "direct": {
     "ran": $([ -n "$B_ST" ] && echo true || echo false),
@@ -549,6 +709,16 @@ if [ "$JSON" -eq 1 ]; then
     "egress_loc": "$(esc "$EGRESS_LOC")",
     "note": "$(esc "$B_NOTE")"
   },
+  "direct_meta_legal": {
+    "url": "$(esc "$META_LEGAL_URL")",
+    "ran": $([ -n "$DOH_USED" ] && echo true || echo false),
+    "status": "$(esc "$BL_ST")",
+    "status_label": "$(esc "$BL_LABEL")",
+    "region": "$(esc "$BL_REGION")",
+    "http_code": $BL_CODE_JSON,
+    "location": "$(esc "$BL_LOCATION")",
+    "note": "$(esc "$BL_NOTE")"
+  },
   "ip_version": $IP_VER,
   "proxy": "$(esc "$PROXY")",
   "verdict": "$(esc "$VERDICT")"
@@ -559,23 +729,25 @@ fi
 
 echo
 echo "${C_B}Meta 地区定位${C_N}  (IPv$IP_VER)"
-loc_line() {             # loc_line <标签> <地区> <状态文案> <未执行原因>
-  local label="$1" region="$2" st_label="$3" note="$4" reason
+loc_line() {             # loc_line <标签> <地区> <状态文案> <未执行原因> [所用 URL]
+  local label="$1" region="$2" st_label="$3" note="$4" url="${5:-}" reason
   if [ -n "$region" ]; then
-    printf '  %-9s : %s%s%s\n' "$label" "$C_G" "$region" "$C_N"
+    printf '  %-16s : %s%s%s  [%s]\n' "$label" "$C_G" "$region" "$C_N" "$url"
   elif [ -n "$note" ]; then
-    printf '  %-9s : %s未执行%s（%s）\n' "$label" "$C_Y" "$C_N" "$note"
+    printf '  %-16s : %s未执行%s（%s）  [%s]\n' "$label" "$C_Y" "$C_N" "$note" "$url"
   else
     case "$st_label" in
       解锁|有地区信号|"该地区不提供 Premium"|"被重定向至 google.cn") reason="页面未返回地区字段" ;;
       "") reason="未知原因" ;;
       *)   reason="$st_label" ;;
     esac
-    printf '  %-9s : %s获取失败%s（%s）\n' "$label" "$C_R" "$C_N" "$reason"
+    printf '  %-16s : %s获取失败%s（%s）  [%s]\n' "$label" "$C_R" "$C_N" "$reason" "$url"
   fi
 }
-loc_line "Local DNS" "$A_REGION" "$A_LABEL" ""
-loc_line "DoH" "$B_REGION" "$B_LABEL" "$B_NOTE"
+loc_line "Local DNS / IG" "$A_REGION" "$A_LABEL" "" "$IG_URL"
+loc_line "Local DNS / Meta" "$AL_REGION" "$AL_LABEL" "$AL_NOTE" "$META_LEGAL_URL"
+loc_line "DoH / IG" "$B_REGION" "$B_LABEL" "$B_NOTE" "$IG_URL"
+loc_line "DoH / Meta" "$BL_REGION" "$BL_LABEL" "$BL_NOTE" "$META_LEGAL_URL"
 echo
 }
 
