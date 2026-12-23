@@ -457,7 +457,7 @@ net_fetch() {             # net_fetch <local|direct> <host> <url> <youtube|insta
     # wget 直连须临时改写 HOSTS_FILE；默认禁止该副作用，须显式 -H 才放行
     # 必须在任何 DoH 查询 / hosts 修改之前跳过
     if [ "$NET_CURL" -eq 0 ] && [ "${ALLOW_HOSTS_OVERRIDE:-0}" -ne 1 ]; then
-      NET_NOTE="wget 不支持 DoH；可安装 curl，或加 -H 临时改写 hosts 启用直连（请求后自动恢复）"
+      NET_NOTE="wget 不支持 DoH；可安装 curl，或加 -H 临时改写 hosts 启用直连"
       return 0
     fi
     # curl 原生 --doh-url 自行解析，JSON DoH 仅用于填充 NET_IPS 供 DNS 比对，允许失败
