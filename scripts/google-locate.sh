@@ -1,32 +1,1142 @@
 #!/usr/bin/env bash
-# =============================================================================
-# google-locate.sh  —  YouTube 地区归属检测：本地 DNS 通道 + 直连通道 双路对照
+set -uo pipefail
+# 警告：本文件由 build.sh 自动生成，请勿直接编辑；请修改 src/locate 下的模块后重新构建。
+# 公共基础工具：环境变量、颜色、JSON 安全转义、HTTP 状态码规范化、输出辅助。
+# 由根目录 build.sh 拼接在公共 shebang / set -uo pipefail 之后。
+
+# ---------- 环境变量（与 network.sh 共用的接口） ----------
+HOSTS_FILE="${HOSTS_FILE:-/etc/hosts}"
+DOH_URL="${DOH_URL:-}"
+REQUEST_INTERVAL="${REQUEST_INTERVAL:-0.5}"
+TMPDIR_D="${TMPDIR:-/tmp}"
+# 私有临时目录：每个脚本实例独占，退出时整目录删除，避免残留与竞态
+LOCATE_TMP="$(mktemp -d "$TMPDIR_D/locate.XXXXXXXX")" || {
+  echo "错误：无法创建临时目录 $TMPDIR_D" >&2
+  exit 2
+}
+cleanup() {
+  net_cleanup
+  rm -rf "$LOCATE_TMP"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+# 调试/测试用：强制协议族检测结果（"4" / "6" / "4 6"），非空时覆盖自动检测
+LOCATE_FAMILY_OVERRIDE="${LOCATE_FAMILY_OVERRIDE:-}"
+# 调试/测试用：强制走 wget 传输分支（变量名沿用 google-locate.sh 的 YT_FORCE_WGET）
+YT_FORCE_WGET="${YT_FORCE_WGET:-0}"
+
+C_R=""; C_G=""; C_Y=""; C_B=""; C_N=""
+# 颜色（非 tty / JSON 模式自动关闭）；在 CLI 解析之后调用
+locate_colors_init() {
+  if [ -t 1 ] && [ "${JSON:-0}" -eq 0 ]; then
+    C_R=$'\033[31m'; C_G=$'\033[32m'; C_Y=$'\033[33m'
+    C_B=$'\033[1m';  C_N=$'\033[0m'
+  else
+    C_R=""; C_G=""; C_Y=""; C_B=""; C_N=""
+  fi
+}
+
+# ---------- JSON 安全转义 ----------
+# 逐字节处理（LC_ALL=C），转义控制字符与引号/反斜杠，其余字节原样透传，
+# 保证 UTF-8 中文等多字节序列不被拆坏，且任何文本都不会破坏 JSON 结构。
+json_escape() {
+  local s="${1-}" out="" i c o
+  for (( i=0; i<${#s}; i++ )); do
+    c="${s:i:1}"
+    case "$c" in
+      '"')  out+='\"' ;;
+      '\')  out+='\\' ;;
+      $'\n') out+='\n' ;;
+      $'\r') out+='\r' ;;
+      $'\t') out+='\t' ;;
+      *)
+        LC_ALL=C printf -v o '%d' "'$c"
+        if (( o < 32 || o == 127 )); then
+          printf -v c '\\u%04x' "$o"
+        fi
+        out+="$c"
+        ;;
+    esac
+  done
+  printf '%s' "$out"
+}
+
+# ---------- HTTP 状态码规范化 ----------
+# curl 连接失败会给出 "000"（带前导零 → 非法 JSON 数字），统一成十进制整数
+json_code() {
+  local c="${1-}"
+  case "$c" in
+    ''|*[!0-9]*) printf '0' ;;
+    *) printf '%d' "$((10#$c))" ;;
+  esac
+}
+
+# ---------- 展示辅助 ----------
+# loc_line <标签> <地区> <状态码> <状态文案> <未执行原因> [所用 URL]
+# 只依据状态码判断「页面无地区字段」，绝不解析中文文案
+loc_line() {
+  local label="${1:-}" region="${2-}" st="${3-}" st_label="${4-}" note="${5-}" url="${6-}" reason
+  if [ "$url" = "-" ]; then url=""; fi
+  if [ -n "$region" ]; then
+    if [ -n "$url" ]; then
+      printf '  %-16s : %s%s%s  [%s]\n' "$label" "$C_G" "$region" "$C_N" "$url"
+    else
+      printf '  %-9s : %s%s%s\n' "$label" "$C_G" "$region" "$C_N"
+    fi
+  elif [ -n "$note" ]; then
+    if [ -n "$url" ]; then
+      printf '  %-16s : %s未执行%s（%s）  [%s]\n' "$label" "$C_Y" "$C_N" "$note" "$url"
+    else
+      printf '  %-9s : %s未执行%s（%s）\n' "$label" "$C_Y" "$C_N" "$note"
+    fi
+  else
+    case "$st" in
+      OK|NOREGION|NOPREM|CN) reason="页面未返回地区字段" ;;
+      "") reason="未知原因" ;;
+      *)   reason="$st_label" ;;
+    esac
+    if [ -n "$url" ]; then
+      printf '  %-16s : %s获取失败%s（%s）  [%s]\n' "$label" "$C_R" "$C_N" "$reason" "$url"
+    else
+      printf '  %-9s : %s获取失败%s（%s）\n' "$label" "$C_R" "$C_N" "$reason"
+    fi
+  fi
+}
+#!/usr/bin/env bash
+# 公共网络层：curl/wget 传输适配、公网协议族探测、DNS 解析、DoH 解析、
+# 目标请求限速、临时 hosts 覆盖。由 locate 入口脚本 source。
 #
-# 原理（主体摘自 xykt/IPQuality 的 MediaUnlockTest_YouTube_Premium）：
+# 调用方须定义：IP_VER PROXY TIMEOUT DOH_URL HOSTS_FILE REQUEST_INTERVAL TMPDIR_D
+# 调用顺序：net_init（自动探测协议族之前，本模块设置 TRANSPORT）
+#           → 业务探测（net_fetch / resolve_host / http_get / detect_family ...）
+#           → EXIT 前 net_cleanup
+# net_fetch 每次清空 outfile，并刷新 NET_RC / NET_CODE / NET_DOH / NET_NOTE / NET_IPS；
+# NET_NOTE 非空表示跳过（未发起目标请求）。
+
+NET_RC=0
+NET_CODE=0
+NET_DOH=""
+NET_NOTE=""
+NET_IPS=""
+
+NET_CURL=0
+NET_WGET=0
+NET_WGET_BUSYBOX=0
+NET_WGET_SUPPORT_S=0
+NET_WGET_SUPPORT_MAX_REDIRECT=0
+NET_LAST_TARGET_END=0
+NET_HOSTS_ADDED=0
+NET_HOSTS_BAK=""
+NET_HOSTS_BLOCKED=0
+
+# 传输参数（每次 net_fetch 按当前 IP_VER / PROXY / TIMEOUT 重建）
+NET_DOPT=()
+NET_WOPT=()
+NET_WV=()
+NET_WL=()
+NET_CURL_H=()
+NET_WGET_H=()
+NET_UA=""
+NET_DIRECT=0
+NET_UPSTREAM=""
+NET_SELECTED=""
+NET_RETRY=""
+NET_HOST=""
+NET_URL=""
+NET_KIND=""
+NET_OUT=""
+NET_RESOLVE_ARG=""
+NET_DOH_FIRST=""
+
+net_init() {
+  local wget_help
+  NET_CURL=0; NET_WGET=0; NET_WGET_BUSYBOX=0; NET_WGET_SUPPORT_S=0
+  NET_WGET_SUPPORT_MAX_REDIRECT=0
+  if command -v curl >/dev/null 2>&1; then NET_CURL=1; fi
+  if command -v wget >/dev/null 2>&1; then
+    NET_WGET=1
+    # 先完整缓存 --help 再匹配：pipefail 下直接管道给 grep -q 会因 grep 提前退出
+    # 让 wget 收到 SIGPIPE，从而把 GNU wget 误判成 busybox
+    wget_help=$(wget --help 2>&1) || :
+    # GNU wget 的 --help 首行含 "GNU Wget"；busybox wget 没有 --version，只吐 usage
+    if ! grep -qi 'gnu wget' <<< "$wget_help"; then NET_WGET_BUSYBOX=1; fi
+    # busybox 的 -S / --max-redirect 随编译选项变化；两者缺一都无法安全读取
+    # 302 首跳响应头（不禁跳转会把重定向后的 200 页面当成 302）
+    if [ "$NET_WGET_BUSYBOX" -eq 1 ]; then
+      if grep -qE '^[[:space:]]*-S[[:space:]]' <<< "$wget_help"; then NET_WGET_SUPPORT_S=1; fi
+      if grep -q -- '--max-redirect' <<< "$wget_help"; then NET_WGET_SUPPORT_MAX_REDIRECT=1; fi
+    else
+      NET_WGET_SUPPORT_S=1
+      NET_WGET_SUPPORT_MAX_REDIRECT=1
+    fi
+  fi
+  if [ "$NET_CURL" -eq 0 ] && [ "$NET_WGET" -eq 0 ]; then
+    echo "错误：需要 curl 或 wget 之一（apt install curl / apk add curl）" >&2
+    return 3
+  fi
+  if [ "$NET_CURL" -eq 1 ]; then TRANSPORT="curl"; else TRANSPORT="wget"; fi
+  # 调试/测试用：YT_FORCE_WGET=1 强制走 wget 分支
+  if [ "${YT_FORCE_WGET:-0}" = "1" ]; then
+    if [ "$NET_WGET" -eq 0 ]; then
+      echo "错误：未安装 wget，无法强制使用 wget" >&2
+      return 3
+    fi
+    NET_CURL=0; TRANSPORT="wget"
+  fi
+  if [ -n "$PROXY" ]; then
+    export http_proxy="$PROXY" https_proxy="$PROXY"
+    case "$PROXY" in
+      socks*) if [ "$NET_CURL" -eq 0 ]; then echo "错误：wget 不支持 socks 代理，请安装 curl" >&2; return 3; fi ;;
+    esac
+  fi
+  : "${IP_VER:=4}"
+  case "$IP_VER" in
+    4|6) ;;
+    *) echo "错误：IP_VER 必须为 4 或 6" >&2; return 3 ;;
+  esac
+  : "${TIMEOUT:=10}"
+  : "${DOH_URL:=}"
+  : "${REQUEST_INTERVAL:=0.5}"
+  : "${HOSTS_FILE:=/etc/hosts}"
+  : "${TMPDIR_D:=${TMPDIR:-/tmp}}"
+  return 0
+}
+
+is_private_v4() {
+  case "${1:-}" in
+    10.*|127.*|0.*|192.168.*|169.254.*) return 0 ;;
+    172.1[6-9].*|172.2[0-9].*|172.3[01].*) return 0 ;;
+    100.6[4-9].*|100.[7-9][0-9].*|100.1[01][0-9].*|100.12[0-7].*) return 0 ;;
+    198.1[89].*) return 0 ;;   # RFC2544 benchmark 段，clash fake-ip / DNS 解锁常用
+    *) return 1 ;;
+  esac
+}
+
+is_private_v6() {
+  case "${1,,}" in
+    ::1|fe80:*|fc*|fd*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+# 出口探测：直连 Cloudflare trace 读 ip= 行；busybox wget 不能强制协议族
+egress_family_present() {  # egress_family_present <4|6>
+  local fam="${1:-4}" url ip
+  if [ "$fam" -eq 6 ]; then
+    url="https://[2606:4700:4700::1111]/cdn-cgi/trace"
+  else
+    url="https://1.1.1.1/cdn-cgi/trace"
+  fi
+  if [ "$NET_CURL" -eq 1 ]; then
+    ip=$(curl -s --max-time 5 "-$fam" "$url" 2>/dev/null | sed -n 's/^ip=//p' | head -1) || :
+  elif [ "$NET_WGET_BUSYBOX" -eq 0 ]; then
+    ip=$(wget -q -T 5 "-$fam" -O - "$url" 2>/dev/null | sed -n 's/^ip=//p' | head -1) || :
+  else
+    return 1   # busybox wget 无法指定 -4/-6，视为不存在
+  fi
+  [ -n "$ip" ] || return 1
+  if [ "$fam" -eq 6 ]; then
+    is_private_v6 "$ip" && return 1
+  else
+    is_private_v4 "$ip" && return 1
+  fi
+  return 0
+}
+
+# 先看本机全局地址，没有则回退到真实出口探测
+detect_family() {         # detect_family <4|6> → 有公网地址则返回 0
+  local fam="${1:-4}" a found=0
+  if command -v ip >/dev/null 2>&1; then
+    while IFS= read -r a; do
+      a="${a%%/*}"
+      [ -n "$a" ] || continue
+      if [ "$fam" -eq 6 ]; then
+        is_private_v6 "$a" || { found=1; break; }
+      else
+        is_private_v4 "$a" || { found=1; break; }
+      fi
+    done < <(ip -o -"$fam" addr show scope global 2>/dev/null \
+             | awk '{for(i=1;i<=NF;i++) if($i=="inet"||$i=="inet6") print $(i+1)}')
+    if [ "$found" -eq 1 ]; then return 0; fi
+  fi
+  egress_family_present "$fam"
+}
+
+# 按当前 IP_VER 做本地解析：优先 dig，其次 nslookup，最后 getent
+resolve_host() {          # resolve_host <host> → 打印首个地址
+  [ $# -ge 1 ] && [ -n "$1" ] || return 1
+  local host="$1" out="" qtype
+  qtype="$([ "$IP_VER" -eq 6 ] && echo AAAA || echo A)"
+  if command -v dig >/dev/null 2>&1; then
+    # dig 的 -4/-6 是「仅用该版本传输 DNS 查询」，纯 v6 容器里 resolv.conf 常是
+    # 127.0.0.11 / 127.0.0.53 这类 v4 stub，会直接失败；故空结果再不带版本重试一次
+    out=$(dig +short "-$IP_VER" "$host" "$qtype" 2>/dev/null | grep -E '^[0-9a-fA-F:.]+$' | head -1) || :
+    if [ -z "$out" ]; then
+      out=$(dig +short "$host" "$qtype" 2>/dev/null | grep -E '^[0-9a-fA-F:.]+$' | head -1) || :
+    fi
+  fi
+  if [ -z "$out" ] && command -v nslookup >/dev/null 2>&1; then
+    out=$(nslookup "-type=$qtype" "$host" 2>/dev/null \
+          | awk '/^Address: /{print $2}' | grep -E '^[0-9a-fA-F:.]+$' | head -1) || :
+  fi
+  if [ -z "$out" ] && command -v getent >/dev/null 2>&1; then
+    out=$(getent ahosts "$host" 2>/dev/null | awk '{print $1}' | grep -E '^[0-9a-fA-F:.]+$' \
+          | { if [ "$IP_VER" -eq 6 ]; then grep ':'; else grep -v ':'; fi; } | head -1) || :
+  fi
+  printf '%s' "$out"
+}
+
+http_get() {              # http_get <url> ["Header: value"...] → 正文
+  [ $# -ge 1 ] || return 1
+  local url="$1"; shift
+  local h=() x
+  if [ "$NET_CURL" -eq 1 ]; then
+    for x in "$@"; do h+=( -H "$x" ); done
+    curl -s --max-time 10 "${h[@]}" "$url" 2>/dev/null || :
+  else
+    for x in "$@"; do h+=( --header="$x" ); done
+    wget -q -T 10 -O - "${h[@]}" "$url" 2>/dev/null || :
+  fi
+}
+
+# 目标站点请求节流：相邻两次目标请求之间至少间隔 REQUEST_INTERVAL 秒（DoH / trace 不计）
+net_throttle() {
+  local now wait
+  now=$(date +%s.%N)
+  if [ "$NET_LAST_TARGET_END" != "0" ]; then
+    wait=$(awk -v i="$REQUEST_INTERVAL" -v e="$NET_LAST_TARGET_END" -v n="$now" \
+      'BEGIN { d = i - (n - e); if (d > 0) printf "%.3f", d; else printf "0" }')
+    if [ "$wait" != "0" ]; then sleep "$wait"; fi
+  fi
+  NET_LAST_TARGET_END=$(date +%s.%N)
+}
+
+net_do_params() {
+  NET_DOPT=(-sSL --max-time "$TIMEOUT" "-$IP_VER")
+  if [ -n "$PROXY" ]; then NET_DOPT+=(--proxy "$PROXY"); fi
+}
+
+# 按 kind 生成浏览器头（curl / wget 共用同一套值）
+net_headers_for() {
+  local accept="text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8"
+  local lang="en-US,en;q=0.9"
+  # CONSENT 必带：欧盟出口不带它会返回 cookie 墙页，拿不到正文
+  local cookie="YSC=BiCUU3-5Gdk; CONSENT=YES+cb.20220301-11-p0.en+FX+700; GPS=1; VISITOR_INFO1_LIVE=4VwPMkB7W5A; PREF=tz=Asia.Shanghai; _gcl_au=1.1.1809531354.1646633279"
+  NET_UA="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+  NET_CURL_H=(-A "$NET_UA")
+  NET_WGET_H=(-U "$NET_UA")
+  case "${1:-}" in
+    youtube)
+      NET_CURL_H+=(-H "Accept-Language: en" -b "$cookie")
+      NET_WGET_H+=(--header="Accept-Language: en" --header="Cookie: $cookie")
+      ;;
+    instagram|legal)
+      # legal 必须带全部 Sec-Fetch-*，否则法律页返回 400 且无 Location
+      NET_CURL_H+=(-H "Accept: $accept" -H "Accept-Language: $lang" \
+        -H 'sec-fetch-dest: document' -H 'sec-fetch-mode: navigate' \
+        -H 'sec-fetch-site: none' -H 'upgrade-insecure-requests: 1')
+      NET_WGET_H+=(--header="Accept: $accept" --header="Accept-Language: $lang" \
+        --header='sec-fetch-dest: document' --header='sec-fetch-mode: navigate' \
+        --header='sec-fetch-site: none' --header='upgrade-insecure-requests: 1')
+      ;;
+  esac
+}
+
+net_doh_endpoints() {     # → 每行一个 DoH 端点；与 curl --doh-url 共用一份，防漂移
+  [ -n "$DOH_URL" ] && printf '%s\n' "$DOH_URL"
+  if [ "$IP_VER" -eq 6 ]; then
+    # 末位那条 v4 端点是给有 NAT64 的环境兜底用的，保留
+    printf '%s\n' "https://[2606:4700:4700::1111]/dns-query" \
+                  "https://[2001:4860:4860::8888]/dns-query" \
+                  "https://1.1.1.1/dns-query"
+  else
+    printf '%s\n' "https://1.1.1.1/dns-query" "https://dns.google/resolve"
+  fi
+}
+
+net_doh_answers_for() {   # net_doh_answers_for <host> <A|AAAA> → NET_IPS（换行分隔）；失败返回 1
+  [ $# -ge 2 ] || return 1
+  local host="$1" typ="$2" ep out ips
+  NET_IPS=""
+  # 逐行读而不是词分割：v6 字面量里的方括号不能被当成 glob
+  while IFS= read -r ep; do
+    [ -n "$ep" ] || continue
+    out=$(http_get "${ep}?name=${host}&type=${typ}" "accept: application/dns-json")
+    [ -z "$out" ] && continue
+    ips=$(printf '%s' "$out" | grep -o '"data": *"[0-9a-fA-F.:]*"' \
+          | sed 's/.*"\([0-9a-fA-F.:]*\)"$/\1/') || :
+    if [ -n "$ips" ]; then NET_IPS="$ips"; return 0; fi
+  done < <(net_doh_endpoints)
+  return 1
+}
+
+net_doh_answers() {       # net_doh_answers <host> → NET_IPS（按当前 IP_VER 选 A/AAAA）
+  [ $# -ge 1 ] || return 1
+  net_doh_answers_for "$1" "$([ "$IP_VER" -eq 6 ] && echo AAAA || echo A)"
+}
+
+net_family_of_ip() {      # net_family_of_ip <ip> → 4 / 6 / 空
+  case "${1:-}" in
+    *:*) printf '6' ;;
+    *.*) printf '4' ;;
+    *)   printf '' ;;
+  esac
+}
+
+net_first_ip_of_family() { # net_first_ip_of_family <多行IP> <4|6> → 首个匹配协议族的地址
+  [ $# -ge 2 ] || return 1
+  local ip fam="$2"
+  while IFS= read -r ip; do
+    [ -n "$ip" ] || continue
+    [ "$(net_family_of_ip "$ip")" = "$fam" ] && { printf '%s' "$ip"; return 0; }
+  done <<< "$1"
+  return 1
+}
+
+# 按当前 IP_VER 从 DoH 结果集里挑出正确协议族的 IP；不同族时重新按 AAAA/A 解析
+net_direct_ip() {         # net_direct_ip <host> → 设置 NET_DOH_FIRST；失败返回 1
+  [ $# -ge 1 ] || return 1
+  local host="$1" typ ips
+  ips=$(net_first_ip_of_family "$NET_IPS" "$IP_VER") || ips=""
+  if [ -z "$ips" ]; then
+    [ "$IP_VER" -eq 6 ] && typ=AAAA || typ=A
+    net_doh_answers_for "$host" "$typ" || return 1
+  fi
+  NET_DOH_FIRST=$(net_first_ip_of_family "$NET_IPS" "$IP_VER") || return 1
+  return 0
+}
+
+net_resolve_arg() {       # net_resolve_arg <host> <ip> → 设置 NET_RESOLVE_ARG
+  [ $# -ge 2 ] || return 1
+  case "$2" in
+    *:*) NET_RESOLVE_ARG="$1:443:[$2]" ;;   # v6 字面量 curl 要求方括号包裹
+    *)   NET_RESOLVE_ARG="$1:443:$2" ;;
+  esac
+}
+
+# ── 临时 hosts 覆盖：唯一恢复实现 ──────────────────────────────
+# 成功才删备份；失败保留备份并置 NET_HOSTS_BLOCKED=1，阻止后续请求继续
+net_hosts_override_off() {
+  if [ "$NET_HOSTS_ADDED" -ne 1 ]; then return 0; fi
+  if [ -n "$NET_HOSTS_BAK" ] && [ -r "$NET_HOSTS_BAK" ] &&
+     cat "$NET_HOSTS_BAK" > "$HOSTS_FILE" 2>/dev/null; then
+    rm -f "$NET_HOSTS_BAK" 2>/dev/null
+    NET_HOSTS_BAK=""; NET_HOSTS_ADDED=0; NET_HOSTS_BLOCKED=0
+    return 0
+  fi
+  NET_HOSTS_BLOCKED=1
+  return 1
+}
+
+net_hosts_override_restore() { net_hosts_override_off; }  # 兼容旧名
+
+# 从备份重建 hosts：只替换本模块写入的条目，不影响其它行；换 IP/域名时先恢复再追加
+net_hosts_override_apply() {  # net_hosts_override_apply <ip> <host>...
+  [ $# -ge 2 ] || return 1
+  local ip="$1"; shift
+  [ -w "$HOSTS_FILE" ] || return 1
+  if [ "$NET_HOSTS_ADDED" -ne 1 ]; then
+    NET_HOSTS_BAK=$(mktemp "$TMPDIR_D/locate-hosts.XXXXXX") || return 1
+    if ! cp "$HOSTS_FILE" "$NET_HOSTS_BAK" 2>/dev/null; then
+      rm -f "$NET_HOSTS_BAK" 2>/dev/null; NET_HOSTS_BAK=""
+      return 1
+    fi
+    NET_HOSTS_ADDED=1
+  fi
+  if ! { cat "$NET_HOSTS_BAK"; printf '\n# locate network temporary\n%s %s\n' "$ip" "$*"; } > "$HOSTS_FILE" 2>/dev/null; then
+    net_hosts_override_off   # 写失败立即尝试恢复；恢复也失败则保留备份并阻止继续
+    return 1
+  fi
+  return 0
+}
+
+net_cleanup() { net_hosts_override_off; }
+
+# ── 请求执行 ───────────────────────────────────────────────────
+# curl 单次请求；NET_CODE 统一把 000 归零。
+# -sSL 配合 --max-redirs 0 收到首跳 3xx（法律页 302）时 curl 以 rc47 退出，
+# 归零以免被当成失败触发多次重试；响应头已由 -D 写入 NET_OUT。
+net_curl_once() {         # net_curl_once <body|headers> [curl 额外参数...]
+  [ $# -ge 1 ] || return 2
+  local mode="$1"; shift
+  net_throttle
+  : > "$NET_OUT" 2>/dev/null
+  if [ "$mode" = headers ]; then
+    if NET_CODE=$(curl "$@" --max-redirs 0 -D "$NET_OUT" -o /dev/null -w '%{http_code}' \
+      "${NET_CURL_H[@]}" "$NET_URL" 2>/dev/null); then NET_RC=0; else NET_RC=$?; fi
+  else
+    if NET_CODE=$(curl "$@" -o "$NET_OUT" -w '%{http_code}' \
+      "${NET_CURL_H[@]}" "$NET_URL" 2>/dev/null); then NET_RC=0; else NET_RC=$?; fi
+  fi
+  if [ "$NET_CODE" = "000" ]; then NET_CODE=0; fi
+  if [ "$mode" = headers ] && [ "$NET_RC" -eq 47 ]; then
+    case "$NET_CODE" in 3[0-9][0-9]) NET_RC=0 ;; esac
+  fi
+  return 0
+}
+
+# curl 直连：先 --doh-url（含重试），失败再 --resolve 固定手工 DoH 结果，绝不退回本地解析。
+# DoH 查询与 HTTP 请求是两条独立连接，JSON 解析为空不应禁掉 --doh-url 路径。
+net_curl_direct() {       # net_curl_direct <body|headers> [curl 额外参数...]
+  [ $# -ge 1 ] || return 2
+  local mode="$1" real_ip; shift
+  if [ -n "$NET_SELECTED" ]; then
+    net_curl_once "$mode" "${NET_DOPT[@]}" "$@" --doh-url "$NET_SELECTED"
+    if [ "$NET_RC" -ne 0 ] && [ -z "$DOH_URL" ] && [ -n "$NET_RETRY" ]; then
+      net_curl_once "$mode" "${NET_DOPT[@]}" "$@" --doh-url "$NET_RETRY"
+      if [ "$NET_RC" -eq 0 ]; then NET_SELECTED="$NET_RETRY"; fi
+    fi
+    if [ "$NET_RC" -eq 0 ]; then NET_UPSTREAM="$NET_SELECTED"; fi
+  fi
+  if [ "$NET_RC" -ne 0 ] && net_direct_ip "$NET_HOST"; then
+    real_ip="$NET_DOH_FIRST"
+    net_resolve_arg "$NET_HOST" "$real_ip"
+    net_curl_once "$mode" "${NET_DOPT[@]}" "$@" --resolve "$NET_RESOLVE_ARG"
+    if [ "$NET_RC" -eq 0 ]; then NET_UPSTREAM="manual-doh → $real_ip"; fi
+  fi
+  if [ "$NET_RC" -eq 0 ]; then NET_DOH="$NET_UPSTREAM"; fi
+  return "$NET_RC"
+}
+
+net_wget_once() {         # net_wget_once <body|headers> <wget 模式参数...>
+  [ $# -ge 1 ] || return 2
+  local mode="$1"; shift
+  net_throttle
+  local w=("${NET_WOPT[@]}" -O "$NET_OUT" "${NET_WGET_H[@]}") err
+  if err=$(wget "$@" "${w[@]}" "$NET_URL" 2>&1); then NET_RC=0; else NET_RC=$?; fi
+  if [ "$mode" = headers ]; then
+    # -S 把响应头打印到 stderr；GNU wget 带两空格缩进，统一去掉便于调用方解析
+    printf '%s\n' "$err" | grep -iE '^(  )?(HTTP/|Location:)' | sed 's/^[[:space:]]*//' > "$NET_OUT" 2>/dev/null
+  fi
+  NET_CODE=$(printf '%s\n' "$err" | grep -o 'HTTP/[0-9.]* [0-9]\{3\}' | tail -1 | awk '{print $2}') || :
+  if [ -z "$NET_CODE" ]; then NET_CODE=0; fi
+  # 法律页只取首跳：--max-redirect=0 下 3xx 会让 wget 非零退出，同样视为正常结果
+  if [ "$mode" = headers ]; then
+    case "$NET_CODE" in 3[0-9][0-9]) NET_RC=0 ;; esac
+  fi
+  if [ "$NET_RC" -eq 0 ]; then NET_DOH="$NET_UPSTREAM"; fi
+  return 0
+}
+
+net_fetch_once() {        # net_fetch_once <body|headers>：单次目标请求，不含 hosts 恢复
+  local mode="$1"
+  NET_CODE=0
+  if [ "$NET_CURL" -eq 1 ]; then
+    if [ "$NET_DIRECT" -eq 1 ]; then net_curl_direct "$mode"; else net_curl_once "$mode" "${NET_DOPT[@]}"; fi
+  elif [ "$mode" = headers ]; then
+    net_wget_once headers "${NET_WL[@]}"
+  else
+    net_wget_once body "${NET_WV[@]}"
+  fi
+}
+net_fetch_body()  { net_fetch_once body; }
+net_fetch_legal() { net_fetch_once headers; }
+
+net_fetch() {             # net_fetch <local|direct> <host> <url> <youtube|instagram|legal> <outfile>
+  [ $# -ge 5 ] || return 2
+  local mode="$1" eps=() real_ip
+  NET_RC=0; NET_CODE=0; NET_DOH=""; NET_NOTE=""; NET_IPS=""
+  NET_DIRECT=0; NET_UPSTREAM=""; NET_SELECTED=""; NET_RETRY=""; NET_DOH_FIRST=""
+  NET_HOST="$2"; NET_URL="$3"; NET_KIND="$4"; NET_OUT="$5"
+  : > "$NET_OUT" 2>/dev/null
+
+  # 上次 hosts 恢复失败：备份仍在，阻止任何后续请求
+  if [ "$NET_HOSTS_BLOCKED" -eq 1 ]; then
+    NET_NOTE="hosts 恢复失败（备份保留于 ${NET_HOSTS_BAK}），已阻止后续请求"
+    NET_RC=1
+    return 1
+  fi
+  # busybox wget 缺 -S 或 --max-redirect 时，在任何 DoH/hosts 修改前跳过法律页首跳探测
+  # （不能禁跳转就会跟随 302，无法读取 302 首跳响应头；GNU wget 两者都保证支持）
+  if [ "$NET_KIND" = "legal" ] && [ "$NET_CURL" -eq 0 ] &&
+     { [ "$NET_WGET_SUPPORT_S" -eq 0 ] || [ "$NET_WGET_SUPPORT_MAX_REDIRECT" -eq 0 ]; }; then
+    NET_NOTE="busybox wget 不支持 -S 或 --max-redirect，无法禁跳转读取 302 首跳响应头；装 curl 或 GNU wget 可启用法律页探测"
+    return 0
+  fi
+
+  if [ "$mode" = "direct" ]; then
+    if [ -n "$PROXY" ]; then
+      NET_NOTE="已指定代理，无法绕过代理自身解析，跳过直连通道"; return 0
+    fi
+    # curl 原生 --doh-url 自行解析，JSON DoH 仅用于填充 NET_IPS 供 DNS 比对，允许失败
+    if [ "$NET_CURL" -eq 0 ] && ! net_doh_answers "$NET_HOST"; then
+      NET_NOTE="DoH 解析失败，无法直连"; return 0
+    fi
+    NET_DIRECT=1
+  fi
+
+  net_headers_for "$NET_KIND"
+  net_do_params
+
+  if [ "$NET_CURL" -eq 1 ]; then
+    if [ "$NET_DIRECT" -eq 1 ]; then
+      mapfile -t eps < <(net_doh_endpoints)
+      NET_SELECTED="${eps[0]:-}"
+      NET_RETRY="${eps[1]:-}"
+      # curl --doh-url 自行解析；额外做一次非阻塞 JSON DoH 填充 NET_IPS 供 DNS 比对，允许失败
+      net_doh_answers "$NET_HOST" || :
+    fi
+  else
+    NET_WOPT=(-T "$TIMEOUT")
+    if [ "$NET_WGET_BUSYBOX" -eq 0 ]; then
+      NET_WOPT+=("-$IP_VER")
+      NET_WV=(-S --no-verbose)
+      NET_WL=(--no-verbose -S --max-redirect=0)
+    else
+      if [ -n "$PROXY" ]; then NET_WOPT+=(-Y on); fi
+      NET_WV=(-q)
+      if [ "$NET_WGET_SUPPORT_S" -eq 1 ] && [ "$NET_WGET_SUPPORT_MAX_REDIRECT" -eq 1 ]; then
+        NET_WL=(-q -S --max-redirect=0)
+      else
+        NET_WL=()
+      fi
+    fi
+    if [ "$NET_DIRECT" -eq 1 ]; then
+      if ! net_direct_ip "$NET_HOST"; then
+        NET_NOTE="DoH 未返回 IPv$IP_VER 地址，无法直连"; return 0
+      fi
+      real_ip="$NET_DOH_FIRST"
+      if ! net_hosts_override_apply "$real_ip" "$NET_HOST"; then
+        if [ "$NET_HOSTS_BLOCKED" -eq 1 ]; then
+          NET_NOTE="hosts 写入与恢复均失败（备份保留于 ${NET_HOSTS_BAK}），已阻止后续请求"
+          NET_RC=1
+          return 1
+        fi
+        NET_NOTE="$HOSTS_FILE 不可写（需 root），wget 无法固定解析结果；装 curl 可启用直连通道"
+        return 0
+      fi
+      NET_UPSTREAM="wget + $HOSTS_FILE 临时覆盖 → $real_ip"
+    fi
+  fi
+
+  # 每次请求后立即恢复 hosts；恢复失败则保留备份并阻止继续
+  if [ "$NET_KIND" = "legal" ]; then net_fetch_legal; else net_fetch_body; fi
+  if ! net_hosts_override_restore; then
+    NET_NOTE="hosts 恢复失败（备份保留于 ${NET_HOSTS_BAK}），已阻止后续请求"
+    NET_RC=1
+  fi
+  return 0
+}
+# 站点探针共享逻辑：结果隔离、页面分类、DNS 判定、出口信息、结论聚合。
+# 由根目录 build.sh 拼接在 probes 平台探针之前；不依赖其它探针模块。
+
+SITE_NAME="${SITE_NAME:-}"
+PROBE_NAMES=()          # 本次参与的请求名（按入口 reset_results 的顺序）
+RESULT_ST=()            # 状态（OK / NOREGION / NOPREM / CN / FAILED / BLOCKED / RATELIMIT）
+RESULT_LABEL=()         # 状态文案
+RESULT_REGION=()        # 地区码
+RESULT_CODE=()          # HTTP 状态码（十进制整数）
+RESULT_LOCATION=()      # Location 响应头（法律页探针）
+RESULT_NOTE=()          # 未执行原因
+RESULT_RAN=()           # 是否实际执行（0/1）
+RESULT_SIZE=()          # 响应体字节数
+RESULT_MIN_SIZE=()      # 页面最小大小阈值
+RESULT_DEFAULT_MIN_SIZE=()  # 原始阈值（离线载入短文件时临时放宽，每轮恢复）
+RESULT_URL=()           # 请求 URL（展示用）
+RESULT_FILE=()          # 本次请求输出文件（raw 留存用）
+RESULT_DOH=()           # 本次请求所用 DoH / 直连解析来源（NET_DOH 快照）
+RESULT_NET_IPS=()       # 本次请求 DoH 官方解析集（NET_IPS 快照）
+# 统一调度元数据（runner 遍历 local/direct 及探针时只读这些数组）
+RESULT_CHANNEL=()       # local | direct
+RESULT_HOST=()          # 请求 host
+RESULT_KIND=()          # youtube | instagram | legal → 网络层与 classify_<kind> 共用
+RESULT_RAW_SUFFIX=()    # raw 文件名后缀
+RESULT_OFFLINE=()       # 离线 -i 时是否从 IN_HTML 载入（0/1）
+RESULT_OFFLINE_NOTE=()  # 离线 -i 时跳过本地附加探针的原因
+declare -A RESULT_IDX=()   # 名称 → 下标（关联数组）
+
+# 每轮重建所有结果数组；双栈切换时必须调用，避免名列表与下标累积
+reset_probe_results() {
+  PROBE_NAMES=()
+  RESULT_ST=() RESULT_LABEL=() RESULT_REGION=() RESULT_CODE=() RESULT_LOCATION=()
+  RESULT_NOTE=() RESULT_RAN=() RESULT_SIZE=() RESULT_MIN_SIZE=() RESULT_DEFAULT_MIN_SIZE=()
+  RESULT_URL=() RESULT_FILE=() RESULT_DOH=() RESULT_NET_IPS=()
+  RESULT_CHANNEL=() RESULT_HOST=() RESULT_KIND=()
+  RESULT_RAW_SUFFIX=() RESULT_OFFLINE=() RESULT_OFFLINE_NOTE=()
+  RESULT_IDX=()
+}
+
+# 初始化一个探针结果槽位
+# probe_slot <name> <min_size> <url> <channel> <host> <kind> <raw_suffix> [offline_ok] [offline_note]
+# kind 同时供网络层（net_fetch）与分类层（classify_<kind>）使用，避免两套名字漂移
+probe_slot() {
+  local name="${1:-}" min_size="${2:-0}" url="${3:-}" channel="${4:-local}" host="${5:-}"
+  local kind="${6:-html}" raw_suffix="${7:-$name}" offline_ok="${8:-0}" offline_note="${9:-}"
+  local n="${#PROBE_NAMES[@]}"
+  [ -n "$name" ] || return 1
+  RESULT_IDX["$name"]=$n
+  PROBE_NAMES+=("$name")
+  RESULT_ST+=("")
+  RESULT_LABEL+=("")
+  RESULT_REGION+=("")
+  RESULT_CODE+=(0)
+  RESULT_LOCATION+=("")
+  RESULT_NOTE+=("")
+  RESULT_RAN+=(0)
+  RESULT_SIZE+=(0)
+  RESULT_MIN_SIZE+=("$min_size")
+  RESULT_DEFAULT_MIN_SIZE+=("$min_size")
+  RESULT_URL+=("$url")
+  RESULT_FILE+=("$LOCATE_TMP/${name}.out")
+  RESULT_DOH+=("")
+  RESULT_NET_IPS+=("")
+  RESULT_CHANNEL+=("$channel")
+  RESULT_HOST+=("$host")
+  RESULT_KIND+=("$kind")
+  RESULT_RAW_SUFFIX+=("$raw_suffix")
+  RESULT_OFFLINE+=("$offline_ok")
+  RESULT_OFFLINE_NOTE+=("$offline_note")
+}
+
+# 判定一次请求结果：每个请求只写自己的槽位，绝不覆盖其它探针的 rc/code/note
+# probe_apply <name> <rc> <code> <file> <note> <kind>
+probe_apply() {
+  local name="${1:-}" rc="${2:-0}" code="${3:-0}" file="${4:-}" note="${5:-}" kind="${6:-html}"
+  local n="" size=0 c rc_n
+  [ -n "$name" ] || return 1
+  n="${RESULT_IDX[$name]:-}"
+  [ -n "$n" ] || return 1
+  c=$(json_code "$code")
+  rc_n=$(json_code "$rc")
+  if [ -n "$file" ] && [ -f "$file" ]; then
+    size=$(wc -c < "$file" 2>/dev/null | tr -d ' ')
+    size=${size:-0}
+  fi
+  RESULT_CODE[n]=$c
+  RESULT_SIZE[n]=$size
+  RESULT_FILE[n]="$file"
+  RESULT_NOTE[n]="$note"
+
+  if [ -n "$note" ]; then
+    RESULT_ST[n]=""; RESULT_LABEL[n]=""; RESULT_REGION[n]=""; RESULT_RAN[n]=0
+    return 0
+  fi
+  RESULT_RAN[n]=1
+
+  if [ "$rc_n" -ne 0 ]; then
+    RESULT_ST[n]="FAILED"; RESULT_LABEL[n]="连接失败"; RESULT_REGION[n]=""
+    return 0
+  fi
+  # 短响应的 429 / 403 优先按 HTTP 状态分类，不受最小页面大小阈值影响
+  case "$c" in
+    429) RESULT_ST[n]="RATELIMIT"; RESULT_LABEL[n]="被限流 (429)"; RESULT_REGION[n]=""; return 0 ;;
+    403) RESULT_ST[n]="BLOCKED";   RESULT_LABEL[n]="被拒绝 (403)"; RESULT_REGION[n]=""; return 0 ;;
+    200|0) : ;;
+    *) [ "$c" -ge 400 ] 2>/dev/null && {
+         RESULT_ST[n]="BLOCKED"; RESULT_LABEL[n]="HTTP $c"; RESULT_REGION[n]=""; return 0
+       } ;;
+  esac
+  if [ "$size" -lt "${RESULT_MIN_SIZE[n]:-0}" ]; then
+    RESULT_ST[n]="FAILED"; RESULT_LABEL[n]="连接失败"; RESULT_REGION[n]=""
+    return 0
+  fi
+  "classify_${kind}" "$name" "$file" "$c"
+}
+
+# ---------- 出口 trace（Cloudflare CDN，纯 IP 访问，不需要 DNS） ----------
+read_egress_trace() {       # 读取 Cloudflare 出口 IP / 地区，写入 EGRESS_IP / EGRESS_LOC
+  local fam="${1:-4}" url trace
+  if [ "$fam" -eq 6 ]; then
+    url="https://[2606:4700:4700::1111]/cdn-cgi/trace"
+  else
+    url="https://1.1.1.1/cdn-cgi/trace"
+  fi
+  trace=$(http_get "$url" 2>/dev/null)
+  EGRESS_IP=$(printf '%s' "$trace" | sed -n 's/^ip=//p' | head -1)
+  EGRESS_LOC=$(printf '%s' "$trace" | sed -n 's/^loc=//p' | head -1)
+}
+
+# ---------- DNS 判定（本地解析 vs 官方 DoH 解析集） ----------
+# 原则：公网 IP 不同不能单独判定本地解析被改写（CDN 会按来源分配不同边缘 IP）。
+#       只有私网/fake-ip、通配符应答，或“官方解析集不同 + 两路地区不同”才判 VIADNS，
+#       也只有这时 dns_rewritten 才为真。
+analyze_dns() {            # analyze_dns <host> <local_dns_ip> <doh_set> <a_region> <b_region> <detail_suffix>
+  local host="${1:-}" local_ip="${2:-}" doh_set="${3:-}" a_region="${4:-}" b_region="${5:-}" suffix="${6:-}"
+  local wild_ip fam="${IP_VER:-4}"
+  DNS_VERDICT=""; DNS_DETAIL=""; DNS_REWRITTEN=0
+
+  if [ -z "$local_ip" ]; then
+    DNS_VERDICT="UNKNOWN"; DNS_DETAIL="DNS 解析失败"
+  elif [ "$fam" -eq 6 ]; then
+    if is_private_v6 "$local_ip"; then
+      DNS_VERDICT="VIADNS"; DNS_DETAIL="解析到内网 IPv6 $local_ip"
+    else
+      DNS_VERDICT="NATIVE"; DNS_DETAIL="公网 IP $local_ip"
+    fi
+  elif is_private_v4 "$local_ip"; then
+    DNS_VERDICT="VIADNS"; DNS_DETAIL="解析到非公网 IP $local_ip（DNS 解锁 / fake-ip）"
+  else
+    DNS_VERDICT="NATIVE"; DNS_DETAIL="公网 IP $local_ip"
+  fi
+
+  # 通配符 DNS 探测：不存在的随机子域居然能解析 → DNS 在应答一切
+  wild_ip=$(resolve_host "test$RANDOM$RANDOM.$host")
+  if [ -n "$wild_ip" ]; then
+    DNS_VERDICT="VIADNS"; DNS_DETAIL="$DNS_DETAIL；通配符 DNS 应答 $wild_ip"
+  fi
+
+  # 官方 DoH 解析集仅作参考：IP 不同可能是 CDN 分配差异，不能单独定性
+  if [ -n "$local_ip" ] && [ -n "$doh_set" ]; then
+    if ! printf '%s\n' "$doh_set" | grep -qxF "$local_ip"; then
+      if [ "$DNS_VERDICT" = "NATIVE" ] && [ -n "$a_region" ] && [ -n "$b_region" ] \
+         && [ "$a_region" != "$b_region" ]; then
+        DNS_VERDICT="VIADNS"
+        DNS_DETAIL="$DNS_DETAIL；本地解析 $local_ip 不在官方解析集内，且两路地区不同"
+      elif [ "$DNS_VERDICT" = "NATIVE" ]; then
+        DNS_DETAIL="$DNS_DETAIL；本地解析 $local_ip 与官方解析集不同（CDN 差异，不能单独判定改写）"
+      elif [ -n "$suffix" ]; then
+        DNS_DETAIL="$DNS_DETAIL；$suffix"
+      fi
+    fi
+  fi
+
+  # 仅公网 IP 不同不报改写；dns_rewritten 与 VIADNS 严格一致
+  if [ "$DNS_VERDICT" = "VIADNS" ]; then DNS_REWRITTEN=1; else DNS_REWRITTEN=0; fi
+}
+
+# ---------- raw 留存 ----------
+save_raw() {              # save_raw <name> <后缀>
+  local name="${1:-}" suffix="${2:-}" n="" file="" dest
+  [ "${RAW:-0}" -eq 1 ] || return 0
+  [ -n "$name" ] || return 0
+  n="${RESULT_IDX[$name]:-}"
+  [ -n "$n" ] || return 0
+  file="${RESULT_FILE[n]:-}"
+  [ -n "$file" ] && [ -f "$file" ] || return 0
+  dest="./${LOCATE_RAW_BASE:-locate}.${suffix}${LOCATE_RAW_SUFFIX:-}.html"
+  cp "$file" "$dest" 2>/dev/null && echo "HTML ($name): $dest" >&2
+}
+
+# ---------- 单次请求（请求隔离 + 限速 + raw） ----------
+# run_request <name> <channel> <host> <url> <kind> <raw_suffix> [note]
+run_request() {
+  local name="${1:-}" channel="${2:-local}" host="${3:-}" url="${4:-}" kind="${5:-html}" raw_suffix="${6:-}"
+  local note="${7-}" n="" out=""
+  [ -n "$name" ] || return 1
+  n="${RESULT_IDX[$name]:-}"
+  [ -n "$n" ] || return 1
+  out="${RESULT_FILE[n]:-}"
+  [ -n "$out" ] || return 1
+  : > "$out" 2>/dev/null
+  # 每次请求独立重置并保存网络层状态，绝不沿用上一次的 NET_DOH / NET_IPS
+  NET_DOH=""; NET_IPS=""
+  if [ -z "$note" ]; then
+    net_fetch "$channel" "$host" "$url" "$kind" "$out"
+    if [ -n "${NET_NOTE:-}" ]; then
+      note="$NET_NOTE"
+      NET_DOH=""; NET_IPS=""
+    else
+      probe_apply "$name" "${NET_RC:-0}" "${NET_CODE:-0}" "$out" "" "$kind"
+    fi
+  fi
+  RESULT_DOH[n]="$NET_DOH"
+  RESULT_NET_IPS[n]="$NET_IPS"
+  NET_DOH=""; NET_IPS=""
+  if [ -n "$note" ]; then
+    RESULT_NOTE[n]="$note"
+    RESULT_ST[n]=""; RESULT_LABEL[n]=""; RESULT_REGION[n]=""; RESULT_RAN[n]=0
+  elif [ "$kind" != "legal" ]; then
+    # -r 只为实际执行的 HTML 请求保存原始文件；legal 响应头与跳过项不产生 html
+    save_raw "$name" "$raw_suffix"
+  fi
+}
+
+# ---------- 离线 HTML 载入 ----------
+load_offline_html() {     # load_offline_html <name> <raw_suffix> [kind]
+  local name="${1:-}" raw_suffix="${2:-}" kind="${3:-html}" n="" f=""
+  [ -n "$name" ] || exit 2
+  n="${RESULT_IDX[$name]:-}"
+  [ -n "$n" ] || exit 2
+  f="${RESULT_FILE[n]:-}"
+  [ -n "$f" ] || exit 2
+  [ -r "$IN_HTML" ] || { echo "读不到文件: $IN_HTML" >&2; exit 2; }
+  cp "$IN_HTML" "$f" 2>/dev/null || exit 2
+  RESULT_MIN_SIZE[n]=0     # 离线模式不拒绝短文件
+  RESULT_DOH[n]=""; RESULT_NET_IPS[n]=""
+  probe_apply "$name" 0 200 "$f" "" "$kind"
+  save_raw "$name" "$raw_suffix"
+}
+
+# ---------- 通道跳过原因（公式化，与探针种类无关） ----------
+direct_skip_note() {
+  if [ -n "${PROXY:-}" ]; then
+    printf '%s' "已指定代理，无法绕过代理自身解析，跳过直连通道"
+  elif [ "${MODE_DIRECT:-always}" = "never" ]; then
+    printf '%s' "已用 -N 关闭直连通道"
+  elif [ -n "${IN_HTML:-}" ] && [ "${EXPLICIT_A:-0}" -eq 0 ]; then
+    printf '%s' "离线分析模式，跳过直连通道（加 -a 可强制）"
+  fi
+}
+
+# ---------- 结论聚合（保守：无足够证据时不宣称改写） ----------
+# 参数：本地主站地区、直连主站地区、法律页本地地区、法律页直连地区、出口地区
+build_verdict() {
+  local a_reg="${1:-}" b_reg="${2:-}" al_reg="${3:-}" bl_reg="${4:-}" e_loc="${5:-}"
+  local direct_label="${SITE_LABEL:-YouTube}"
+  local a_st="${A_ST:-}" b_st="${B_ST:-}" a_label="${A_LABEL:-}" b_label="${B_LABEL:-}"
+  local dns_verdict="${DNS_VERDICT:-}"
+  VERDICT=""
+  if [ -n "$b_st" ]; then
+    if [ "$b_st" = "FAILED" ]; then
+      VERDICT="直连不通 —— 本机只能靠本地解析（DNS 解锁）访问 $direct_label"
+    elif [ "$b_st" = "CN" ]; then
+      VERDICT="直连被识别为中国大陆 —— 本地解析掩盖了真实归属"
+    elif [ "${SITE_NAME:-}" = "meta" ]; then
+      if [ -z "$b_reg" ] && [ -z "$a_reg" ] && [ -z "$bl_reg" ] && [ -z "$al_reg" ]; then
+        VERDICT="两路都没拿到地区信号（通道 A ${a_st} / 通道 B ${b_st}）"
+      elif [ -n "$bl_reg" ] && [ -n "$al_reg" ] && [ "$al_reg" != "$bl_reg" ]; then
+        VERDICT="Meta 法律页显示本地出口 ${al_reg}、直连出口 ${bl_reg}；地区不同，但需结合 DNS 与 IG 信号确认是否为 DNS 改写"
+      elif [ -n "$b_reg" ] && [ -n "$a_reg" ] && [ "$a_reg" != "$b_reg" ]; then
+        VERDICT="Instagram 直连地区 ${b_reg}、本地地区 ${a_reg}；地区不同，需结合法律页与 DNS 信号确认归属"
+      elif [ -n "$a_reg" ] && [ -n "$b_reg" ] && [ "$a_reg" = "$b_reg" ]; then
+        if [ "$dns_verdict" = "VIADNS" ]; then
+          VERDICT="本地解析已被改写（fake-ip / 通配符），但两路出口地区都是 ${b_reg}"
+        else
+          VERDICT="两路地区一致（${b_reg}）—— 本地解析未改写出口归属"
+        fi
+      elif [ -n "$bl_reg" ] && [ -n "$al_reg" ] && [ "$al_reg" = "$bl_reg" ]; then
+        if [ "$dns_verdict" = "VIADNS" ]; then
+          VERDICT="本地解析已被改写（fake-ip / 通配符），但法律页两路地区都是 ${bl_reg}"
+        else
+          VERDICT="法律页两路地区一致（${bl_reg}）—— 未发现本地解析改写出口归属"
+        fi
+      elif [ -n "$b_reg" ] || [ -n "$bl_reg" ]; then
+        VERDICT="直连地区 ${b_reg:-${bl_reg}}；本地解析未给出可对照的 Instagram 地区"
+      else
+        VERDICT="直连无地区信号（通道 B ${b_st}）；本地 ${a_st}${a_reg:+ ${a_reg}}"
+      fi
+    else
+      # YouTube
+      if [ "$a_st" = "OK" ] && [ -n "$a_reg" ] && [ -n "$b_reg" ] && [ "$a_reg" != "$b_reg" ]; then
+        VERDICT="本机真实地区 ${b_reg}；本地解析（DNS 解锁）把 YouTube 出口伪装成 ${a_reg}"
+      elif [ -n "$a_reg" ] && [ "$a_reg" = "$b_reg" ]; then
+        if [ "$dns_verdict" = "VIADNS" ]; then
+          VERDICT="本地解析已被改写（fake-ip / 通配符），但两路出口地区都是 ${b_reg}"
+        else
+          VERDICT="两路地区一致（${b_reg}）—— 本地解析未改写出口归属"
+        fi
+      else
+        VERDICT="直连 ${b_label}${b_reg:+ ${b_reg}}；本地 ${a_label}${a_reg:+ ${a_reg}}"
+      fi
+    fi
+    if [ -n "$e_loc" ] && [ -n "$b_reg" ] && [ "$e_loc" != "$b_reg" ]; then
+      if [ "${SITE_NAME:-}" = "meta" ]; then
+        VERDICT="$VERDICT（注：Cloudflare 看到出口在 ${e_loc}）"
+      else
+        VERDICT="$VERDICT（注：Cloudflare 看到出口在 ${e_loc}，Google 判定为 ${b_reg}）"
+      fi
+    fi
+  fi
+}
+# YouTube 独立探针：https://www.youtube.com/premium
+# 从 SSR HTML 抓 "contentRegion":"XX"；关键字判断可用性；DNS 通配符/官方解析集判定。
+
+YT_URL="https://www.youtube.com/premium"
+YT_MIN_SIZE=1000
+YT_HOST="www.youtube.com"
+
+# 原则（主体摘自 xykt/IPQuality 的 MediaUnlockTest_YouTube_Premium）：
 #   1. 带伪装 cookie 请求 https://www.youtube.com/premium
-#   2. 从返回 HTML 里抓 "contentRegion":"XX"  —— Google 边缘节点判定的地区
+#   2. 从返回 HTML 里抓 "contentRegion":"XX" —— Google 边缘节点判定的地区
 #   3. grep 关键字判断可用性：ad-free / not available in your country / google.cn
 #   4. dig/nslookup 看域名是否被解析到私网地址 + 随机子域看是否通配符应答
-#
-# 双通道（默认同时跑，结果并列输出）：
-#   通道 A「本地解析」：系统 DNS 请求 —— DNS 解锁生效时走中继，地区=解锁商出口国
-#   通道 B「直连」    ：DoH 取 Google 官方解析后直连 —— 地区=本机真实归属
-#
-# 依赖：curl 或 wget 任一（自动选择，优先 curl）；解析用 dig/nslookup/getent 任一。
-#       wget 模式下通道 B 需要可写 /etc/hosts（即 root）才能固定解析结果；-6 模式 DoH 直连 Cloudflare/Google 的 v6 端点。
-#
-# 用法：
-#   ./google-locate.sh             # 自动检测本机公网 v4/v6：两者都有时先后各测一遍；
-#                                  #   只有一种时只测那一种；都没有时回退 IPv4
-#   ./google-locate.sh -N          # 只测通道 A（省一次请求）
-#   ./google-locate.sh -D https://dns.google/resolve    # 指定 DoH 服务器
-#   ./google-locate.sh -6          # IPv6 双通道（通道 B 走 v6 DoH 端点，末位 v4 端点兜底 NAT64）
-#   ./google-locate.sh -x http://127.0.0.1:8080         # 走 HTTP 代理（不做通道 B）
-#   ./google-locate.sh -j          # 输出 JSON（v4/v6 都测时为 {"ipv4":{...},"ipv6":{...}}）
-#   ./google-locate.sh -r          # 保留原始 HTML 到 ./yt-premium.{local,direct}.html
-#                                  #   v4/v6 都测时文件名加 .v4/.v6：./yt-premium.local.v4.html
-#   ./google-locate.sh -i page.html  # 离线分析已保存的 HTML（加 -a 才跑通道 B）
-# =============================================================================
+
+classify_html() {        # classify_html <name> <file> <http_code>
+  local name="${1:-}" f="${2:-}" n="" v
+  [ -n "$name" ] || return 0
+  n="${RESULT_IDX[$name]:-}"
+  [ -n "$n" ] || return 0
+  if grep -q 'www\.google\.cn' "$f"; then
+    RESULT_ST[n]="CN";     RESULT_LABEL[n]="被重定向至 google.cn"
+  elif grep -q 'not available in your country' "$f"; then
+    RESULT_ST[n]="NOPREM"; RESULT_LABEL[n]="该地区不提供 Premium"
+  elif grep -q 'ad-free' "$f"; then
+    RESULT_ST[n]="OK";     RESULT_LABEL[n]="解锁"
+  else
+    RESULT_ST[n]="FAILED"; RESULT_LABEL[n]="页面特征未识别（YouTube 可能改了文案）"
+  fi
+  # 地区：contentRegion 为主，GL / countryCode 兜底（取最后一次出现，与上游 xykt/IPQuality 保持一致）
+  v=$(grep -o '"contentRegion":"[^"]*"' "$f" | tail -1 | sed 's/.*:"//; s/"$//')
+  [ -z "$v" ] && v=$(grep -o '"GL":"[A-Z]\{2\}"' "$f" | tail -1 | sed 's/.*:"//; s/"$//')
+  [ -z "$v" ] && v=$(grep -o '"countryCode":"[A-Z]\{2\}"' "$f" | tail -1 | sed 's/.*:"//; s/"$//')
+  RESULT_REGION[n]="$v"
+}
+
+# 统一调度按 kind 分发分类函数；网络层仍按 youtube 设置浏览器头
+classify_youtube() { classify_html "$@"; }
+# 公共 CLI 与 runner：解析参数、初始化网络层、按「协议族 → 通道 → probe」遍历，
+# 每次请求独立保存 NET_DOH / NET_IPS 状态并独立解析判定。
+# 由根目录 build.sh 拼接在平台探针之后、平台入口之前；本文件只定义函数，
+# 真正的执行入口是平台入口末尾的 runner_main "$@"（此时 usage / 变量 / 探针均已就位）。
+
+# ---------- 公共 CLI（原样保留 -46x:i:D:jaNrh） ----------
+locate_parse_args() {
+  # 变量初始化在解析之前完成，保证 set -u 下任何分支（尤其 -h / -j / -i）都不炸
+  IP_VER="${IP_VER:-4}"
+  IP_VER_SET="${IP_VER_SET:-0}"
+  PROXY="${PROXY:-}"
+  JSON="${JSON:-0}"
+  RAW="${RAW:-0}"
+  TIMEOUT="${TIMEOUT:-15}"
+  IN_HTML="${IN_HTML:-}"
+  MODE_DIRECT="${MODE_DIRECT:-always}"
+  EXPLICIT_A="${EXPLICIT_A:-0}"
+  DOH_URL="${DOH_URL:-}"
+  OPTIND=1
+  while getopts ":46x:i:D:jaNrh" opt; do
+    case "$opt" in
+      4) IP_VER=4; IP_VER_SET=1 ;;
+      6) IP_VER=6; IP_VER_SET=1 ;;
+      x) PROXY="$OPTARG" ;;
+      i) IN_HTML="$OPTARG" ;;
+      D) DOH_URL="$OPTARG" ;;
+      j) JSON=1 ;;
+      a) MODE_DIRECT="always"; EXPLICIT_A=1 ;;
+      N) MODE_DIRECT="never" ;;
+      r) RAW=1 ;;
+      h) usage; exit 0 ;;
+      *) echo "未知参数，-h 查看用法" >&2; exit 2 ;;
+    esac
+  done
+  locate_colors_init
+}
+
+# ---------- 展示：JSON 与中文界面均由各站点入口提供 ----------
+display_text() {
+  echo
+  echo "${C_B}${LOCATE_TITLE:-}${C_N}  (IPv${IP_VER:-4})"
+  display_lines
+  echo
+}
+
+# ---------- 统一通道与探针调度（local/direct 共用一套遍历） ----------
+# 各探针的 channel/host/url/kind/raw_suffix/离线行为由入口 reset_results 中的
+# probe_slot 声明；runner 只按 PROBE_NAMES 顺序遍历，不再有两套手写调度。
+run_channels() {
+  local name n channel host url kind raw_suffix offline_ok offline_note the_note note_direct
+  note_direct=$(direct_skip_note)
+  for name in "${PROBE_NAMES[@]}"; do
+    n="${RESULT_IDX[$name]}"
+    channel="${RESULT_CHANNEL[n]:-local}"
+    host="${RESULT_HOST[n]:-}"
+    url="${RESULT_URL[n]:-}"
+    kind="${RESULT_KIND[n]:-html}"
+    raw_suffix="${RESULT_RAW_SUFFIX[n]:-$name}"
+    offline_ok="${RESULT_OFFLINE[n]:-0}"
+    offline_note="${RESULT_OFFLINE_NOTE[n]:-}"
+    the_note=""
+    if [ -n "$IN_HTML" ] && [ "$channel" = "local" ] && [ "$offline_ok" -eq 1 ]; then
+      # -i 指定的文件始终作为主 local 探针；-a 只额外开启其余在线探针
+      load_offline_html "$name" "$raw_suffix" "$kind"
+      continue
+    fi
+    if [ -n "$IN_HTML" ] && [ "$EXPLICIT_A" -eq 0 ]; then
+      if [ "$channel" = "direct" ]; then
+        the_note="$note_direct"
+      elif [ -n "$offline_note" ]; then
+        the_note="$offline_note"
+      else
+        the_note="离线分析模式，跳过此项探测（加 -a 可强制）"
+      fi
+    elif [ "$channel" = "direct" ] && [ -n "$note_direct" ]; then
+      the_note="$note_direct"
+    fi
+    if [ -n "$the_note" ]; then
+      RESULT_NOTE[n]="$the_note"
+      RESULT_ST[n]=""; RESULT_LABEL[n]=""; RESULT_REGION[n]=""; RESULT_RAN[n]=0
+      RESULT_DOH[n]=""; RESULT_NET_IPS[n]=""
+      continue
+    fi
+    run_request "$name" "$channel" "$host" "$url" "$kind" "$raw_suffix"
+  done
+}
+
+# ---------- 单次协议族遍历 ----------
+run_family() {            # run_family <4|6>
+  local fam="${1:-4}" name n
+  IP_VER="$fam"
+  LOCATE_RAW_SUFFIX=""
+  [ "$DUAL" -eq 1 ] && LOCATE_RAW_SUFFIX=".$([ "$fam" -eq 4 ] && echo v4 || echo v6)"
+
+  # 双栈每轮彻底重建结果槽位与展示全局变量，杜绝跨协议族残留
+  reset_probe_results
+  reset_results
+  for name in "${PROBE_NAMES[@]}"; do
+    n="${RESULT_IDX[$name]}"
+    : > "${RESULT_FILE[n]}" 2>/dev/null
+    RESULT_MIN_SIZE[n]="${RESULT_DEFAULT_MIN_SIZE[n]:-0}"
+  done
+  A_ST=""; A_LABEL=""; A_REGION=""
+  B_ST=""; B_LABEL=""; B_REGION=""; B_NOTE=""
+  AL_ST=""; AL_LABEL=""; AL_REGION=""; AL_LOCATION=""; AL_NOTE=""
+  BL_ST=""; BL_LABEL=""; BL_REGION=""; BL_LOCATION=""; BL_NOTE=""
+  DOH_USED=""; EGRESS_IP=""; EGRESS_LOC=""; LOCAL_DNS_IP=""
+  DNS_VERDICT=""; DNS_DETAIL=""; DNS_REWRITTEN=0; VERDICT=""
+
+  run_channels
+  finalize_results
+
+  if [ "$JSON" -eq 1 ]; then
+    emit_family_json
+  else
+    display_text
+  fi
+}
+
+# ---------- 主入口 ----------
+runner_main() {
+  locate_parse_args "$@"
+  # net_init 失败必须直接退出（不继续探测）
+  net_init || exit $?
+
+  # ---------- 公网协议族自动检测 ----------
+  # 仅在未显式指定协议族/代理/离线分析时自动选择；-j、-N 仍照常自动选择
+  AUTO_SELECT=1
+  [ "$IP_VER_SET" -eq 1 ] && AUTO_SELECT=0
+  [ -n "$PROXY" ] && AUTO_SELECT=0
+  [ -n "$IN_HTML" ] && AUTO_SELECT=0
+
+  DUAL=0
+  if [ "$AUTO_SELECT" -eq 1 ]; then
+    # 调试/测试用：LOCATE_FAMILY_OVERRIDE 非空时直接替换检测结果（"4" / "6" / "4 6"）
+    FAMILIES="${LOCATE_FAMILY_OVERRIDE:-}"
+    if [ -z "$FAMILIES" ]; then
+      detect_family 4 && FAMILIES="4"
+      detect_family 6 && FAMILIES="${FAMILIES:+$FAMILIES }6"
+    fi
+
+    case "$FAMILIES" in
+      "4 6"|"6 4") DUAL=1 ;;
+      "4") IP_VER=4 ;;
+      "6") IP_VER=6 ;;
+      ""|*)
+        # 一种都没有（或未知值）：保持原 IPv4 行为，仅提示一次
+        if [ -z "$FAMILIES" ]; then
+          echo "提示：未检测到公网 v4/v6，回退 IPv4 检测" >&2
+        fi
+        IP_VER=4
+        ;;
+    esac
+  fi
+
+  if [ "$DUAL" -eq 1 ]; then
+    if [ "$JSON" -eq 1 ]; then
+      local j4="$LOCATE_TMP/family.4.json" j6="$LOCATE_TMP/family.6.json"
+      run_family 4 > "$j4"
+      run_family 6 > "$j6"
+      printf '{\n  "ipv4": %s,\n  "ipv6": %s\n}\n' "$(cat "$j4")" "$(cat "$j6")"
+    else
+      run_family 4
+      run_family 6
+    fi
+  else
+    run_family "$IP_VER"
+  fi
+}
+# YouTube 地区定位入口：本地 DNS 通道 + 直连通道 双路对照。
+# 由根目录 bash build.sh 按固定顺序拼接生成 scripts/google-locate.sh。
 
 set -uo pipefail
 
@@ -37,12 +1147,14 @@ JSON=0
 RAW=0
 TIMEOUT=15
 IN_HTML=""
-MODE_DIRECT="always"     # always / never
+MODE_DIRECT="always"
 EXPLICIT_A=0
-DOH_URL=""
-HOSTS_FILE="${HOSTS_FILE:-/etc/hosts}"
-# 调试/测试用：强制检测结果（"4" / "6" / "4 6"），非空时覆盖自动检测
-LOCATE_FAMILY_OVERRIDE="${LOCATE_FAMILY_OVERRIDE:-}"
+
+LOCATE_SITE="google"
+SITE_NAME="youtube"
+LOCATE_TITLE="Google 地区定位"
+LOCATE_RAW_BASE="yt-premium"
+SITE_LABEL="YouTube"
 
 # 用法文本（-h）。与文件头部注释保持同步：改一处必须同步另一处
 usage() {
@@ -78,547 +1190,68 @@ google-locate.sh  —  YouTube 地区归属检测：本地 DNS 通道 + 直连�
 USAGE
 }
 
-while getopts ":46x:i:D:jaNrh" opt; do
-  case "$opt" in
-    4) IP_VER=4; IP_VER_SET=1 ;;
-    6) IP_VER=6; IP_VER_SET=1 ;;
-    x) PROXY="$OPTARG" ;;
-    i) IN_HTML="$OPTARG" ;;
-    D) DOH_URL="$OPTARG" ;;
-    j) JSON=1 ;;
-    a) MODE_DIRECT="always"; EXPLICIT_A=1 ;;
-    N) MODE_DIRECT="never" ;;
-    r) RAW=1 ;;
-    h) usage; exit 0 ;;
-    *) echo "未知参数，-h 查看用法" >&2; exit 2 ;;
-  esac
-done
-
-# ---------- 颜色（非 tty 时自动关闭） ----------
-if [ -t 1 ] && [ "$JSON" -eq 0 ]; then
-  C_R=$'\033[31m'; C_G=$'\033[32m'; C_Y=$'\033[33m'
-  C_B=$'\033[1m';  C_N=$'\033[0m'
-else
-  C_R=""; C_G=""; C_Y=""; C_B=""; C_N=""
-fi
-
-# ---------- 传输层探测：curl 优先，退回 wget ----------
-HAVE_CURL=0; HAVE_WGET=0; WGET_BUSYBOX=0
-command -v curl >/dev/null 2>&1 && HAVE_CURL=1
-if command -v wget >/dev/null 2>&1; then
-  HAVE_WGET=1
-  # GNU wget 的 --help 首行含 "GNU Wget"；busybox wget 没有 --version，只吐 usage
-  wget --help 2>&1 | grep -qi 'gnu wget' || WGET_BUSYBOX=1
-fi
-if [ "$HAVE_CURL" -eq 0 ] && [ "$HAVE_WGET" -eq 0 ]; then
-  echo "错误：需要 curl 或 wget 之一（apt install curl / apk add curl）" >&2
-  exit 3
-fi
-if [ "$HAVE_CURL" -eq 1 ]; then TRANSPORT="curl"; else TRANSPORT="wget"; fi
-# 调试/测试用：强制走 wget 分支（YT_FORCE_WGET=1），便于在没有 curl 的环境外验证逻辑
-[ "${YT_FORCE_WGET:-0}" = "1" ] && HAVE_CURL=0 && TRANSPORT="wget"
-if [ -n "$PROXY" ]; then
-  export http_proxy="$PROXY" https_proxy="$PROXY"
-  # wget 不支持 socks，只有 curl 支持
-  case "$PROXY" in
-    socks*) [ "$HAVE_CURL" -eq 0 ] && { echo "错误：wget 不支持 socks 代理，请安装 curl" >&2; exit 3; } ;;
-  esac
-fi
-
-# ---------- 公网协议族自动检测 ----------
-is_private_v4() {
-  case "$1" in
-    10.*|127.*|0.*|192.168.*|169.254.*) return 0 ;;
-    172.1[6-9].*|172.2[0-9].*|172.3[01].*) return 0 ;;
-    100.6[4-9].*|100.[7-9][0-9].*|100.1[01][0-9].*|100.12[0-7].*) return 0 ;;
-    198.1[89].*) return 0 ;;   # RFC2544 benchmark 段，clash fake-ip / DNS 解锁常用
-    *) return 1 ;;
-  esac
+# ---------- 平台配置：结果槽位 / 独立解析 / 展示 ----------
+# 调度元数据（通道、host、url、kind、raw 后缀、离线入口）交给 runner 统一遍历
+reset_results() {
+  probe_slot "yt_local"  "$YT_MIN_SIZE" "$YT_URL" "local"  "$YT_HOST" "youtube" "local"  1
+  probe_slot "yt_direct" "$YT_MIN_SIZE" "$YT_URL" "direct" "$YT_HOST" "youtube" "direct" 0
 }
 
-is_private_v6() {
-  case "${1,,}" in
-    ::1|fe80:*|fc*|fd*) return 0 ;;
-    *) return 1 ;;
-  esac
+finalize_results() {
+  local nl="${RESULT_IDX[yt_local]:-0}" nd="${RESULT_IDX[yt_direct]:-0}"
+  A_ST="${RESULT_ST[nl]:-}"; A_LABEL="${RESULT_LABEL[nl]:-}"; A_REGION="${RESULT_REGION[nl]:-}"
+  B_ST="${RESULT_ST[nd]:-}"; B_LABEL="${RESULT_LABEL[nd]:-}"; B_REGION="${RESULT_REGION[nd]:-}"
+  B_NOTE="${RESULT_NOTE[nd]:-}"
+  DOH_USED="${RESULT_DOH[nd]:-}"
+
+  EGRESS_IP=""; EGRESS_LOC=""
+  if [ -n "$B_ST" ]; then
+    read_egress_trace "${IP_VER:-4}"
+  fi
+
+  LOCAL_DNS_IP=$(resolve_host "$YT_HOST")
+  analyze_dns "$YT_HOST" "$LOCAL_DNS_IP" "${RESULT_NET_IPS[nd]:-}" \
+    "$A_REGION" "$B_REGION" "本地解析与官方解析集不同"
+
+  build_verdict "$A_REGION" "$B_REGION" "" "" "$EGRESS_LOC"
 }
 
-# 出口探测：直连 Cloudflare trace 读 ip= 行；busybox wget 不能强制协议族
-egress_family_present() {  # egress_family_present <4|6>
-  local fam="$1" url ip
-  if [ "$fam" -eq 6 ]; then
-    url="https://[2606:4700:4700::1111]/cdn-cgi/trace"
-  else
-    url="https://1.1.1.1/cdn-cgi/trace"
-  fi
-  if [ "$HAVE_CURL" -eq 1 ]; then
-    ip=$(curl -s --max-time 5 "-$fam" "$url" 2>/dev/null | sed -n 's/^ip=//p' | head -1)
-  elif [ "$WGET_BUSYBOX" -eq 0 ]; then
-    ip=$(wget -q -T 5 "-$fam" -O - "$url" 2>/dev/null | sed -n 's/^ip=//p' | head -1)
-  else
-    return 1   # busybox wget 无法指定 -4/-6，视为不存在
-  fi
-  [ -n "$ip" ] || return 1
-  if [ "$fam" -eq 6 ]; then
-    is_private_v6 "$ip" && return 1
-  else
-    is_private_v4 "$ip" && return 1
-  fi
-  return 0
+emit_family_json() {
+  local nl="${RESULT_IDX[yt_local]:-0}" nd="${RESULT_IDX[yt_direct]:-0}"
+  printf '{\n'
+  printf '  "transport": "%s",\n' "$(json_escape "${TRANSPORT:-}")"
+  printf '  "local": {\n'
+  printf '    "status": "%s",\n' "$(json_escape "${RESULT_ST[nl]:-}")"
+  printf '    "status_label": "%s",\n' "$(json_escape "${RESULT_LABEL[nl]:-}")"
+  printf '    "region": "%s",\n' "$(json_escape "${RESULT_REGION[nl]:-}")"
+  printf '    "resolved_ip": "%s",\n' "$(json_escape "${LOCAL_DNS_IP:-}")"
+  printf '    "unlock_type": "%s",\n' "$(json_escape "${DNS_VERDICT:-}")"
+  printf '    "dns_detail": "%s",\n' "$(json_escape "${DNS_DETAIL:-}")"
+  printf '    "dns_rewritten": %s,\n' "$([ "${DNS_REWRITTEN:-0}" -eq 1 ] && echo true || echo false)"
+  printf '    "http_code": %d,\n' "$(json_code "${RESULT_CODE[nl]:-0}")"
+  printf '    "html_size": %d\n' "$(json_code "${RESULT_SIZE[nl]:-0}")"
+  printf '  },\n'
+  printf '  "direct": {\n'
+  printf '    "ran": %s,\n' "$([ -n "${RESULT_ST[nd]:-}" ] && echo true || echo false)"
+  printf '    "status": "%s",\n' "$(json_escape "${RESULT_ST[nd]:-}")"
+  printf '    "status_label": "%s",\n' "$(json_escape "${RESULT_LABEL[nd]:-}")"
+  printf '    "region": "%s",\n' "$(json_escape "${RESULT_REGION[nd]:-}")"
+  printf '    "doh": "%s",\n' "$(json_escape "${DOH_USED:-}")"
+  printf '    "egress_ip": "%s",\n' "$(json_escape "${EGRESS_IP:-}")"
+  printf '    "egress_loc": "%s",\n' "$(json_escape "${EGRESS_LOC:-}")"
+  printf '    "note": "%s"\n' "$(json_escape "${RESULT_NOTE[nd]:-}")"
+  printf '  },\n'
+  printf '  "ip_version": %d,\n' "${IP_VER:-4}"
+  printf '  "proxy": "%s",\n' "$(json_escape "${PROXY:-}")"
+  printf '  "verdict": "%s"\n' "$(json_escape "${VERDICT:-}")"
+  printf '}\n'
 }
 
-# 先看本机全局地址，没有则回退到真实出口探测
-detect_family() {         # detect_family <4|6> → 有公网地址则返回 0
-  local fam="$1" a found=0
-  if command -v ip >/dev/null 2>&1; then
-    while IFS= read -r a; do
-      a="${a%%/*}"
-      [ -n "$a" ] || continue
-      if [ "$fam" -eq 6 ]; then
-        is_private_v6 "$a" || { found=1; break; }
-      else
-        is_private_v4 "$a" || { found=1; break; }
-      fi
-    done < <(ip -o -"$fam" addr show scope global 2>/dev/null \
-             | awk '{for(i=1;i<=NF;i++) if($i=="inet"||$i=="inet6") print $(i+1)}')
-    [ "$found" -eq 1 ] && return 0
-  fi
-  egress_family_present "$fam"
+display_lines() {
+  local nl="${RESULT_IDX[yt_local]:-0}" nd="${RESULT_IDX[yt_direct]:-0}"
+  loc_line "Local DNS" "${RESULT_REGION[nl]:-}" "${RESULT_ST[nl]:-}" "${RESULT_LABEL[nl]:-}" "" "-"
+  loc_line "DoH" "${RESULT_REGION[nd]:-}" "${RESULT_ST[nd]:-}" "${RESULT_LABEL[nd]:-}" "${RESULT_NOTE[nd]:-}" "-"
 }
 
-# 仅在未显式指定协议族/代理/离线分析时自动选择；-j、-N 仍照常自动选择
-AUTO_SELECT=1
-[ "$IP_VER_SET" -eq 1 ] && AUTO_SELECT=0
-[ -n "$PROXY" ] && AUTO_SELECT=0
-[ -n "$IN_HTML" ] && AUTO_SELECT=0
-
-DUAL=0
-if [ "$AUTO_SELECT" -eq 1 ]; then
-  # 调试/测试用：LOCATE_FAMILY_OVERRIDE 非空时直接替换检测结果（"4" / "6" / "4 6"）
-  FAMILIES="$LOCATE_FAMILY_OVERRIDE"
-  if [ -z "$FAMILIES" ]; then
-    detect_family 4 && FAMILIES="4"
-    detect_family 6 && FAMILIES="${FAMILIES:+$FAMILIES }6"
-  fi
-
-  case "$FAMILIES" in
-    "4 6"|"6 4") DUAL=1 ;;
-    "4") IP_VER=4 ;;
-    "6") IP_VER=6 ;;
-    ""|*)
-      # 一种都没有（或未知值）：保持原 IPv4 行为，仅提示一次
-      if [ -z "$FAMILIES" ]; then
-        echo "提示：未检测到公网 v4/v6，回退 IPv4 检测" >&2
-      fi
-      IP_VER=4
-      ;;
-  esac
-fi
-
-UA="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
-# CONSENT 必带：欧盟出口不带它会返回 cookie 墙页，拿不到正文
-# 其余 cookie 只为稳定会话；地区判定只认边缘节点按 IP 写入的 contentRegion，与 PREF 的 tz 无关
-COOKIE="YSC=BiCUU3-5Gdk; CONSENT=YES+cb.20220301-11-p0.en+FX+700; GPS=1; VISITOR_INFO1_LIVE=4VwPMkB7W5A; PREF=tz=Asia.Shanghai; _gcl_au=1.1.1809531354.1646633279"
-YT_URL="https://www.youtube.com/premium"
-# 目标站点请求节流：相邻两次目标请求之间至少间隔 REQUEST_INTERVAL 秒（DoH / trace 不计）
-REQUEST_INTERVAL="${REQUEST_INTERVAL:-0.5}"
-LAST_TARGET_END=0
-
-TMPDIR_D="${TMPDIR:-/tmp}"
-HTML1="$(mktemp "$TMPDIR_D/yt-unlock.XXXXXX.1.html")"
-HTML2="$(mktemp "$TMPDIR_D/yt-unlock.XXXXXX.2.html")"
-JSON4=""
-JSON6=""
-HOSTS_BAK=""
-HOSTS_ADDED=0
-
-hosts_override_off() {
-  if [ "$HOSTS_ADDED" -eq 1 ] && [ -n "$HOSTS_BAK" ] && [ -r "$HOSTS_BAK" ]; then
-    cat "$HOSTS_BAK" > "$HOSTS_FILE" 2>/dev/null
-  fi
-  HOSTS_ADDED=0
-  [ -n "$HOSTS_BAK" ] && rm -f "$HOSTS_BAK"
-  HOSTS_BAK=""
-}
-cleanup() {
-  hosts_override_off
-  rm -f "$HTML1" "$HTML2" ${JSON4:+"$JSON4"} ${JSON6:+"$JSON6"} ${HOSTS_BAK:+"$HOSTS_BAK"}
-}
-trap cleanup EXIT INT TERM
-
-# ---------- 传输抽象 ----------
-LAST_RC=0
-LAST_CODE=0
-MIN_SIZE=1000            # 响应太短视为失败（离线分析模式置 0）
-
-# 目标站点请求节流：只在上一次目标请求结束后不足 REQUEST_INTERVAL 秒时补 sleep（首次不等待）
-throttle_target_request() {
-  local now wait
-  now=$(date +%s.%N)
-  if [ "$LAST_TARGET_END" != 0 ]; then
-    wait=$(awk -v i="$REQUEST_INTERVAL" -v e="$LAST_TARGET_END" -v n="$now" \
-      'BEGIN { d = i - (n - e); if (d > 0) printf "%.3f", d; else printf "0" }')
-    [ "$wait" != "0" ] && sleep "$wait"
-  fi
-  LAST_TARGET_END=$(date +%s.%N)
-}
-
-fetch_html() {           # fetch_html <输出文件> [curl 专用额外参数...]
-  local out="$1"; shift
-  throttle_target_request
-  LAST_CODE=0
-  if [ "$HAVE_CURL" -eq 1 ]; then
-    LAST_CODE=$(curl "${CURL_OPTS[@]}" "$@" -o "$out" -w '%{http_code}' \
-      -A "$UA" -H "Accept-Language: en" -b "$COOKIE" "$YT_URL" 2>/dev/null)
-    LAST_RC=$?
-    LAST_TARGET_END=$(date +%s.%N)
-    return
-  fi
-  # ---- wget 分支（GNU / busybox 参数集不同） ----
-  local w=( -O "$out" -T "$TIMEOUT" -U "$UA"
-            --header="Accept-Language: en" --header="Cookie: $COOKIE" )
-  [ "$WGET_BUSYBOX" -eq 0 ] && w+=( "-$IP_VER" )
-  [ -n "$PROXY" ] && [ "$WGET_BUSYBOX" -eq 1 ] && w+=( -Y on )
-  if [ "$WGET_BUSYBOX" -eq 1 ]; then
-    wget -q "${w[@]}" "$YT_URL" 2>/dev/null
-    LAST_RC=$?
-  else
-    local err
-    err=$(wget --no-verbose -S "${w[@]}" "$YT_URL" 2>&1)
-    LAST_RC=$?
-    LAST_CODE=$(printf '%s\n' "$err" | grep -o 'HTTP/[0-9.]* [0-9]\{3\}' | tail -1 | awk '{print $2}')
-    [ -z "$LAST_CODE" ] && LAST_CODE=0
-  fi
-  LAST_TARGET_END=$(date +%s.%N)
-}
-
-http_get() {             # http_get <url> ["Header: value"...] → 正文
-  local url="$1"; shift
-  local h=() x
-  if [ "$HAVE_CURL" -eq 1 ]; then
-    for x in "$@"; do h+=( -H "$x" ); done
-    curl -s --max-time 8 "${h[@]}" "$url" 2>/dev/null
-  else
-    for x in "$@"; do h+=( --header="$x" ); done
-    wget -q -T 8 -O - "${h[@]}" "$url" 2>/dev/null
-  fi
-}
-
-# ---------- 通用判定 ----------
-classify_html() {        # classify_html <html文件>
-  local f="$1" size
-  size=$(wc -c < "$f" 2>/dev/null | tr -d ' '); size=${size:-0}
-  ST=""; ST_LABEL=""; REGION=""
-
-  if [ "$LAST_RC" -ne 0 ] || [ "$size" -lt "$MIN_SIZE" ]; then
-    ST="FAILED"; ST_LABEL="连接失败"; return
-  fi
-  if grep -q 'www\.google\.cn' "$f"; then
-    ST="CN";     ST_LABEL="被重定向至 google.cn"
-  elif grep -q 'not available in your country' "$f"; then
-    ST="NOPREM"; ST_LABEL="该地区不提供 Premium"
-  elif grep -q 'ad-free' "$f"; then
-    ST="OK";     ST_LABEL="解锁"
-  else
-    ST="FAILED"; ST_LABEL="页面特征未识别（YouTube 可能改了文案）"
-  fi
-
-  # 地区：contentRegion 为主，GL / countryCode 兜底（取最后一次出现，与上游 xykt/IPQuality 保持一致）
-  REGION=$(grep -o '"contentRegion":"[^"]*"' "$f" | tail -1 | sed 's/.*:"//; s/"$//')
-  [ -z "$REGION" ] && REGION=$(grep -o '"GL":"[A-Z]\{2\}"' "$f" | tail -1 | sed 's/.*:"//; s/"$//')
-  [ -z "$REGION" ] && REGION=$(grep -o '"countryCode":"[A-Z]\{2\}"' "$f" | tail -1 | sed 's/.*:"//; s/"$//')
-}
-
-probe_family() {         # probe_family <4|6>
-  IP_VER="$1"
-  CURL_OPTS=(-sSL --max-time "$TIMEOUT" "-$IP_VER")
-  [ -n "$PROXY" ] && CURL_OPTS+=(--proxy "$PROXY")
-  # 两族共用临时文件：清空，避免上一次的内容让失败的一族报出旧 html_size
-  : > "$HTML1" 2>/dev/null
-  : > "$HTML2" 2>/dev/null
-
-# ---------- 通道 A：本地解析 ----------
-if [ -n "$IN_HTML" ]; then
-  if [ ! -r "$IN_HTML" ]; then echo "读不到文件: $IN_HTML" >&2; exit 2; fi
-  cp "$IN_HTML" "$HTML1" 2>/dev/null || exit 2
-  LAST_RC=0; LAST_CODE=200; MIN_SIZE=0
-else
-  fetch_html "$HTML1"
-fi
-classify_html "$HTML1"
-A_ST="$ST"; A_LABEL="$ST_LABEL"; A_REGION="$REGION"
-HTTP_CODE=$LAST_CODE
-HTML_SIZE=$(wc -c < "$HTML1" 2>/dev/null | tr -d ' '); HTML_SIZE=${HTML_SIZE:-0}
-
-if [ "$RAW" -eq 1 ]; then
-  cp "$HTML1" "./yt-premium.local${LOCATE_RAW_SUFFIX:-}.html" 2>/dev/null && echo "通道 A HTML: ./yt-premium.local${LOCATE_RAW_SUFFIX:-}.html" >&2
-fi
-
-# ---------- 判定本地解析是否被改写 ----------
-# 统一解析：优先 dig，其次 nslookup，最后 getent（glibc 自带，最通用）
-resolve_host() {
-  local host="$1" out="" qtype
-  qtype="$([ "$IP_VER" -eq 6 ] && echo AAAA || echo A)"
-  if command -v dig >/dev/null 2>&1; then
-    # dig 的 -4/-6 是「仅用该版本传输 DNS 查询」，纯 v6 容器里 resolv.conf 常是
-    # 127.0.0.11 / 127.0.0.53 这类 v4 stub，会直接失败；故空结果再不带版本重试一次
-    out=$(dig +short "-$IP_VER" "$host" "$qtype" 2>/dev/null | grep -E '^[0-9a-fA-F:.]+$' | head -1)
-    if [ -z "$out" ]; then
-      out=$(dig +short "$host" "$qtype" 2>/dev/null | grep -E '^[0-9a-fA-F:.]+$' | head -1)
-    fi
-  fi
-  if [ -z "$out" ] && command -v nslookup >/dev/null 2>&1; then
-    out=$(nslookup "-type=$([ "$IP_VER" -eq 6 ] && echo AAAA || echo A)" "$host" 2>/dev/null \
-          | awk '/^Address: /{print $2}' | grep -E '^[0-9a-fA-F:.]+$' | head -1)
-  fi
-  if [ -z "$out" ] && command -v getent >/dev/null 2>&1; then
-    out=$(getent ahosts "$host" 2>/dev/null | awk '{print $1}' | grep -E '^[0-9a-fA-F:.]+$' \
-          | { if [ "$IP_VER" -eq 6 ]; then grep ':' ; else grep -v ':' ; fi; } | head -1)
-  fi
-  printf '%s' "$out"
-}
-
-LOCAL_DNS_IP=$(resolve_host www.youtube.com)
-DNS_VERDICT=""; DNS_DETAIL=""
-
-if [ -z "$LOCAL_DNS_IP" ]; then
-  DNS_VERDICT="UNKNOWN"; DNS_DETAIL="DNS 解析失败"
-elif [ "$IP_VER" -eq 6 ]; then
-  if is_private_v6 "$LOCAL_DNS_IP"; then
-    DNS_VERDICT="VIADNS"; DNS_DETAIL="解析到内网 IPv6 $LOCAL_DNS_IP"
-  else
-    DNS_VERDICT="NATIVE"; DNS_DETAIL="公网 IP $LOCAL_DNS_IP"
-  fi
-else
-  if is_private_v4 "$LOCAL_DNS_IP"; then
-    DNS_VERDICT="VIADNS"; DNS_DETAIL="解析到非公网 IP $LOCAL_DNS_IP（DNS 解锁 / fake-ip）"
-  else
-    DNS_VERDICT="NATIVE"; DNS_DETAIL="公网 IP $LOCAL_DNS_IP"
-  fi
-fi
-
-# 通配符 DNS 探测：不存在的随机子域居然能解析 → DNS 在应答一切
-WILD_IP=$(resolve_host "test$RANDOM$RANDOM.www.youtube.com")
-if [ -n "$WILD_IP" ]; then
-  DNS_VERDICT="VIADNS"; DNS_DETAIL="$DNS_DETAIL；通配符 DNS 应答 $WILD_IP"
-fi
-
-# ---------- 通道 B：DoH 直连 ----------
-B_ST=""; B_LABEL=""; B_REGION=""; B_NOTE=""; EGRESS_IP=""; EGRESS_LOC=""
-DOH_USED=""; REAL_IP=""; DOH_SET=""; DNS_REWRITTEN=0; DIRECT_RUN=0
-
-doh_endpoints() {        # doh_endpoints → 每行一个 DoH 端点；doh_answers 与 --doh-url 共用这一份，防两处漂移
-  [ -n "$DOH_URL" ] && printf '%s\n' "$DOH_URL"
-  if [ "$IP_VER" -eq 6 ]; then
-    # 末位那条 v4 端点是给有 NAT64 的环境兜底用的，保留
-    printf '%s\n' "https://[2606:4700:4700::1111]/dns-query" \
-                  "https://[2001:4860:4860::8888]/dns-query" \
-                  "https://1.1.1.1/dns-query"
-  else
-    printf '%s\n' "https://1.1.1.1/dns-query" "https://dns.google/resolve"
-  fi
-}
-
-doh_answers() {          # doh_answers <host> <A|AAAA> → 每行一个 IP
-  local host="$1" typ="$2" ep out ips
-  # 逐行读而不是词分割：v6 字面量里的方括号不能被当成 glob
-  while IFS= read -r ep; do
-    [ -n "$ep" ] || continue
-    out=$(http_get "${ep}?name=${host}&type=${typ}" "accept: application/dns-json")
-    [ -z "$out" ] && continue
-    ips=$(printf '%s' "$out" | grep -o '"data": *"[0-9a-fA-F.:]*"' \
-          | sed 's/.*"\([0-9a-fA-F.:]*\)"$/\1/')
-    if [ -n "$ips" ]; then printf '%s\n' "$ips"; return 0; fi
-  done < <(doh_endpoints)
-  return 1
-}
-
-hosts_override_on() {    # hosts_override_on <ip> —— 临时把域名钉到指定 IP
-  local ip="$1"
-  [ -w "$HOSTS_FILE" ] || return 1
-  HOSTS_BAK=$(mktemp "$TMPDIR_D/yt-hosts.XXXXXX") || return 1
-  cp "$HOSTS_FILE" "$HOSTS_BAK" 2>/dev/null || return 1
-  printf '\n# google-locate.sh temporary\n%s www.youtube.com\n' "$ip" >> "$HOSTS_FILE" 2>/dev/null || return 1
-  HOSTS_ADDED=1
-  return 0
-}
-
-if [ -n "$PROXY" ]; then
-  B_NOTE="已指定代理，无法绕过代理自身解析，跳过通道 B"
-elif [ "$MODE_DIRECT" = "never" ]; then
-  B_NOTE="已用 -N 关闭通道 B"
-elif [ -n "$IN_HTML" ] && [ "$EXPLICIT_A" -eq 0 ]; then
-  B_NOTE="离线分析模式，跳过通道 B（加 -a 可强制）"
-else
-  DIRECT_RUN=1
-  # B0. 取 Google 官方解析集，用于判断本地解析是否被改写
-  DOH_SET=$(doh_answers www.youtube.com "$([ "$IP_VER" -eq 6 ] && echo AAAA || echo A)")
-  REAL_IP=$(printf '%s' "$DOH_SET" | head -1)
-  if [ -n "$LOCAL_DNS_IP" ] && [ -n "$DOH_SET" ]; then
-    printf '%s\n' "$DOH_SET" | grep -qxF "$LOCAL_DNS_IP" || DNS_REWRITTEN=1
-  fi
-
-  if [ "$HAVE_CURL" -eq 1 ]; then
-    # B1. curl 自带 DoH：整条重定向链都走 DoH
-    # 默认值与重试值都从 doh_endpoints 取前两条（mapfile 逐行读，方括号不当 glob）
-    mapfile -t DOH_EPS < <(doh_endpoints)
-    DOH_TRY="${DOH_EPS[0]:-}"
-    DOH_RETRY="${DOH_EPS[1]:-}"
-    fetch_html "$HTML2" --doh-url "$DOH_TRY"
-    if [ "$LAST_RC" -ne 0 ] && [ -z "$DOH_URL" ] && [ -n "$DOH_RETRY" ]; then
-      DOH_TRY="$DOH_RETRY"
-      fetch_html "$HTML2" --doh-url "$DOH_TRY"
-    fi
-    if [ "$LAST_RC" -eq 0 ]; then
-      DOH_USED="$DOH_TRY"
-    elif [ -n "$REAL_IP" ]; then
-      # B2. 退回手工 DoH 解析 + --resolve 固定解析
-      # v6 字面量 curl 要求方括号包裹：--resolve "host:443:[ip]"；v4 保持原样
-      DOH_USED="manual-doh → $REAL_IP"
-      case "$REAL_IP" in
-        *:*) RESOLVE_ARG="www.youtube.com:443:[${REAL_IP}]" ;;
-        *)   RESOLVE_ARG="www.youtube.com:443:${REAL_IP}" ;;
-      esac
-      fetch_html "$HTML2" --resolve "$RESOLVE_ARG"
-    fi
-  else
-    # B1'. wget 没有 --resolve / --doh-url，只能临时改 hosts 固定解析
-    if [ -n "$REAL_IP" ] && hosts_override_on "$REAL_IP"; then
-      DOH_USED="wget + $HOSTS_FILE 临时覆盖 → $REAL_IP"
-      fetch_html "$HTML2"
-      hosts_override_off
-    elif [ -z "$REAL_IP" ]; then
-      B_NOTE="DoH 解析失败，无法直连"
-    else
-      B_NOTE="$HOSTS_FILE 不可写（需 root），wget 无法固定解析结果；装 curl 可启用通道 B"
-    fi
-  fi
-
-  if [ -n "$DOH_USED" ]; then
-    classify_html "$HTML2"
-    B_ST="$ST"; B_LABEL="$ST_LABEL"; B_REGION="$REGION"
-    [ "$RAW" -eq 1 ] && cp "$HTML2" "./yt-premium.direct${LOCATE_RAW_SUFFIX:-}.html" 2>/dev/null \
-      && echo "通道 B HTML: ./yt-premium.direct${LOCATE_RAW_SUFFIX:-}.html" >&2
-
-    # B3. Cloudflare 视角的真实出口（纯 IP 访问，不需要 DNS；v6 走证书 SAN 里的 v6 字面量）
-    if [ "$IP_VER" -eq 6 ]; then
-      TRACE_URL="https://[2606:4700:4700::1111]/cdn-cgi/trace"
-    else
-      TRACE_URL="https://1.1.1.1/cdn-cgi/trace"
-    fi
-    TRACE=$(http_get "$TRACE_URL")
-    EGRESS_IP=$(printf '%s' "$TRACE" | sed -n 's/^ip=//p' | head -1)
-    EGRESS_LOC=$(printf '%s' "$TRACE" | sed -n 's/^loc=//p' | head -1)
-
-    # B4. 本地解析不在官方解析集且两路地区不同 → 确认是 DNS 改写
-    if [ "$DNS_REWRITTEN" -eq 1 ] && [ "$DNS_VERDICT" = "NATIVE" ] \
-       && [ -n "$B_REGION" ] && [ -n "$A_REGION" ] && [ "$A_REGION" != "$B_REGION" ]; then
-      DNS_VERDICT="VIADNS"
-      DNS_DETAIL="$DNS_DETAIL；本地解析 $LOCAL_DNS_IP 不在 Google 官方解析集内"
-    fi
-  fi
-fi
-
-# ---------- 结论 ----------
-VERDICT=""
-if [ -n "$B_ST" ]; then
-  if [ "$B_ST" = "FAILED" ]; then
-    VERDICT="直连不通 —— 本机只能靠本地解析（DNS 解锁）访问 YouTube"
-  elif [ "$B_ST" = "CN" ]; then
-    VERDICT="直连被识别为中国大陆 —— 本地解析掩盖了真实归属"
-  elif [ "$A_ST" = "OK" ] && [ -n "$A_REGION" ] && [ -n "$B_REGION" ] && [ "$A_REGION" != "$B_REGION" ]; then
-    VERDICT="本机真实地区 ${B_REGION}；本地解析（DNS 解锁）把 YouTube 出口伪装成 ${A_REGION}"
-  elif [ -n "$A_REGION" ] && [ "$A_REGION" = "$B_REGION" ]; then
-    if [ "$DNS_VERDICT" = "VIADNS" ]; then
-      VERDICT="本地解析已被改写（fake-ip / 通配符），但两路出口地区都是 ${B_REGION}"
-    else
-      VERDICT="两路地区一致（${B_REGION}）—— 本地解析未改写出口归属"
-    fi
-  else
-    VERDICT="直连 ${B_LABEL}${B_REGION:+ ${B_REGION}}；本地 ${A_LABEL}${A_REGION:+ ${A_REGION}}"
-  fi
-  if [ -n "$EGRESS_LOC" ] && [ -n "$B_REGION" ] && [ "$EGRESS_LOC" != "$B_REGION" ]; then
-    VERDICT="$VERDICT（注：Cloudflare 看到出口在 ${EGRESS_LOC}，Google 判定为 ${B_REGION}）"
-  fi
-fi
-
-# curl 连接失败时会给出 "000"（带前导零 → 非法 JSON 数字），统一成十进制整数
-HTTP_CODE_JSON=0
-case "$HTTP_CODE" in
-  ''|*[!0-9]*) ;;
-  *) HTTP_CODE_JSON=$((10#$HTTP_CODE)) ;;
-esac
-
-# ---------- 输出 ----------
-if [ "$JSON" -eq 1 ]; then
-  esc() { printf '%s' "${1//\"/\\\"}"; }
-  cat <<EOF
-{
-  "transport": "$(esc "$TRANSPORT")",
-  "local": {
-    "status": "$(esc "$A_ST")",
-    "status_label": "$(esc "$A_LABEL")",
-    "region": "$(esc "$A_REGION")",
-    "resolved_ip": "$(esc "$LOCAL_DNS_IP")",
-    "unlock_type": "$(esc "$DNS_VERDICT")",
-    "dns_detail": "$(esc "$DNS_DETAIL")",
-    "dns_rewritten": $([ "$DNS_REWRITTEN" -eq 1 ] && echo true || echo false),
-    "http_code": $HTTP_CODE_JSON,
-    "html_size": $HTML_SIZE
-  },
-  "direct": {
-    "ran": $([ -n "$B_ST" ] && echo true || echo false),
-    "status": "$(esc "$B_ST")",
-    "status_label": "$(esc "$B_LABEL")",
-    "region": "$(esc "$B_REGION")",
-    "doh": "$(esc "$DOH_USED")",
-    "egress_ip": "$(esc "$EGRESS_IP")",
-    "egress_loc": "$(esc "$EGRESS_LOC")",
-    "note": "$(esc "$B_NOTE")"
-  },
-  "ip_version": $IP_VER,
-  "proxy": "$(esc "$PROXY")",
-  "verdict": "$(esc "$VERDICT")"
-}
-EOF
-  return 0
-fi
-
-echo
-echo "${C_B}Google 地区定位${C_N}  (IPv$IP_VER)"
-loc_line() {             # loc_line <标签> <地区> <状态文案> <未执行原因>
-  local label="$1" region="$2" st_label="$3" note="$4" reason
-  if [ -n "$region" ]; then
-    printf '  %-9s : %s%s%s\n' "$label" "$C_G" "$region" "$C_N"
-  elif [ -n "$note" ]; then
-    printf '  %-9s : %s未执行%s（%s）\n' "$label" "$C_Y" "$C_N" "$note"
-  else
-    case "$st_label" in
-      解锁|有地区信号|"该地区不提供 Premium"|"被重定向至 google.cn") reason="页面未返回地区字段" ;;
-      "") reason="未知原因" ;;
-      *)   reason="$st_label" ;;
-    esac
-    printf '  %-9s : %s获取失败%s（%s）\n' "$label" "$C_R" "$C_N" "$reason"
-  fi
-}
-loc_line "Local DNS" "$A_REGION" "$A_LABEL" ""
-loc_line "DoH" "$B_REGION" "$B_LABEL" "$B_NOTE"
-echo
-}
-
-if [ "$DUAL" -eq 1 ]; then
-  if [ "$JSON" -eq 1 ]; then
-    JSON4=$(mktemp "$TMPDIR_D/yt-locate-json.XXXXXX.4") || exit 2
-    JSON6=$(mktemp "$TMPDIR_D/yt-locate-json.XXXXXX.6") || exit 2
-    LOCATE_RAW_SUFFIX=".v4"; probe_family 4 > "$JSON4"
-    LOCATE_RAW_SUFFIX=".v6"; probe_family 6 > "$JSON6"
-    printf '{\n  "ipv4": %s,\n  "ipv6": %s\n}\n' "$(cat "$JSON4")" "$(cat "$JSON6")"
-    exit 0
-  fi
-  LOCATE_RAW_SUFFIX=".v4"; probe_family 4
-  LOCATE_RAW_SUFFIX=".v6"; probe_family 6
-  exit 0
-fi
-
-LOCATE_RAW_SUFFIX=""
-probe_family "$IP_VER"
+# 入口：所有变量与函数均已定义后才执行 CLI / 网络 / 探测
+runner_main "$@"
